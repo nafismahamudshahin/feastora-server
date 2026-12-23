@@ -202,5 +202,25 @@ router.get("/packages", async (req, res) => {
   })
 })
 
+router.get("/packages/:id", async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const packageDocument = await packageCollection.findOne(
+    { _id: new ObjectId(req.params.id) },
+    { projection: { managerId: 0, demoBatchId: 0 } }
+  )
+
+  if (!packageDocument) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  const { _id, ...managerPackage } = packageDocument
+  return res.json({
+    package: { ...managerPackage, id: _id.toString() },
+  })
+})
+
 
 export default router
