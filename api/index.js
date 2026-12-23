@@ -1,28 +1,35 @@
-import app from "../src/app.js"
-import { connectToDatabase } from "../src/config/database.js"
+let startupPromise = null
 
-let connectionPromise = null
-
-async function ensureDatabaseConnection() {
-  if (!connectionPromise) {
-    connectionPromise = connectToDatabase().catch((error) => {
-      connectionPromise = null
+async function getApp() {
+  if (!startupPromise) {
+    startupPromise = (async () => {
+      const { default: app } = await import("../src/app.js")
+      const { connectToDatabase } = await import("../src/config/database.js")
+      await connectToDatabase()
+      return app
+    })().catch((error) => {
+      startupPromise = null
       throw error
     })
   }
-  return connectionPromise
+  return startupPromise
 }
 
 export default async function handler(req, res) {
   try {
-    await ensureDatabaseConnection()
+    const app = await getApp()
     return app(req, res)
   } catch (error) {
     console.error("Feastora server startup error:", error)
     if (res.headersSent) return
-    return res.status(500).json({
-      error: "Backend failed to start",
-      detail: error instanceof Error ? error.message : String(error),
-    })
+    res.statusCode = 500
+    res.setHeader("content-type", "application/json")
+    res.end(
+      JSON.stringify({
+        error: "Backend failed to start",
+        detail: error instanceof Error ? error.message : String(error),
+      })
+    )
+    return
   }
 }
