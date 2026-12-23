@@ -152,6 +152,262 @@ router.get("/bookings", verifyCustomerToken, async (req, res) => {
 })
 
 
+router.post(
+  "/bookings/:id/payment/verify",
+  verifyCustomerToken,
+  async (req, res) => {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: "Invalid booking ID" })
+    }
+
+    const bookingId = new ObjectId(req.params.id)
+    const booking = await bookingCollection.findOne({
+      _id: bookingId,
+      customerId: req.customerId,
+    })
+
+    if (!booking) {
+      return res.status(404).json({ error: "Booking not found" })
+    }
+
+    if (booking.payment.status === "paid") {
+      return res.json({ booking: serializeBooking(booking), paymentConfirmed: true })
+    }
+
+    const requestedSessionId = req.body?.sessionId
+    const sessionId =
+      typeof requestedSessionId === "string"
+        ? requestedSessionId
+        : booking.payment.checkoutSessionId
+
+    if (
+      booking.status !== "completed" ||
+      booking.payment.status !== "checkout_pending" ||
+      booking.payment.method !== "stripe" ||
+      typeof booking.payment.checkoutSessionId !== "string" ||
+      sessionId !== booking.payment.checkoutSessionId
+    ) {
+      return res.status(409).json({ error: "No Stripe payment is awaiting confirmation" })
+    }
+
+    let checkout
+    try {
+      const result = await retrieveStripeCheckout(sessionId)
+      if (result.error) {
+        return res.status(result.status).json({ error: result.error })
+      }
+      checkout = result.checkout
+    } catch {
+      return res.status(502).json({ error: "Could not verify Stripe payment" })
+    }
+
+    const paymentMatchesBooking =
+      checkout.id === booking.payment.checkoutSessionId &&
+      checkout.status === "complete" &&
+      checkout.payment_status === "paid" &&
+      checkout.currency === "bdt" &&
+      checkout.amount_total === booking.totalAmountInPaisa &&
+      checkout.metadata?.bookingId === booking._id.toString() &&
+      checkout.metadata?.customerId === req.customerId &&
+      checkout.metadata?.paymentAttemptId === booking.payment.attemptId
+
+    if (!paymentMatchesBooking) {
+      return res.json({
+        booking: serializeBooking(booking),
+        paymentConfirmed: false,
+      })
+    }
+
+    await bookingCollection.updateOne(
+      {
+        _id: bookingId,
+        customerId: req.customerId,
+        status: "completed",
+        "payment.status": "checkout_pending",
+        "payment.method": "stripe",
+        "payment.attemptId": booking.payment.attemptId,
+        "payment.checkoutSessionId": checkout.id,
+        totalAmountInPaisa: checkout.amount_total,
+      },
+      {
+        $set: {
+          "payment.status": "paid",
+          "payment.paidAt": new Date(),
+          "payment.providerReference": checkout.payment_intent ?? checkout.id,
+          updatedAt: new Date(),
+        },
+        $unset: {
+          "payment.checkoutUrl": "",
+        },
+      }
+    )
+
+    const updatedBooking = await bookingCollection.findOne({
+      _id: bookingId,
+      customerId: req.customerId,
+    })
+    return res.json({
+      booking: serializeBooking(updatedBooking),
+      paymentConfirmed: updatedBooking.payment.status === "paid",
+    })
+  }
+)
+
+router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid booking ID" })
+  }
+
+  const bookingId = new ObjectId(req.params.id)
+  const booking = await bookingCollection.findOne({
+    _id: bookingId,
+    customerId: req.customerId,
+  })
+
+  if (!booking) {
+    return res.status(404).json({ error: "Booking not found" })
+  }
+
+  if (booking.status !== "completed") {
+    return res
+      .status(409)
+      .json({ error: "Payment is available after the event is complete" })
+  }
+
+  if (booking.payment.status === "paid") {
+    return res.status(409).json({ error: "This booking has already been paid" })
+  }
+
+  const method = req.body?.method
+  if (!["stripe", "sslcommerz", "manual"].includes(method)) {
+    return res.status(400).json({ error: "Choose a supported payment method" })
+  }
+
+  if (method === "manual") {
+    if (booking.payment.status === "manual_pending") {
+      return res.json({ booking: serializeBooking(booking) })
+    }
+
+    if (booking.payment.status !== "due") {
+      return res.status(409).json({
+        error: "Finish or cancel the current payment attempt before switching",
+      })
+    }
+
+    const manualRequest = await bookingCollection.updateOne(
+      {
+        _id: bookingId,
+        customerId: req.customerId,
+        status: "completed",
+        "payment.status": "due",
+      },
+      {
+        $set: {
+          "payment.status": "manual_pending",
+          "payment.method": "manual",
+          "payment.requestedAt": new Date(),
+          updatedAt: new Date(),
+        },
+      }
+    )
+    if (!manualRequest.matchedCount) {
+      return res.status(409).json({
+        error: "A payment attempt is already in progress",
+      })
+    }
+
+    const updatedBooking = await bookingCollection.findOne({
+      _id: bookingId,
+      customerId: req.customerId,
+    })
+
+    return res.json({ booking: serializeBooking(updatedBooking) })
+  }
+
+  if (
+    booking.payment.status === "checkout_pending" &&
+    booking.payment.method === method &&
+    booking.payment.checkoutUrl
+  ) {
+    return res.json({ checkoutUrl: booking.payment.checkoutUrl })
+  }
+
+  if (booking.payment.status !== "due") {
+    return res.status(409).json({
+      error: "Finish or cancel the current payment attempt before switching",
+    })
+  }
+
+  const attemptId = randomUUID()
+  const transactionId = `${booking._id.toString()}-${attemptId}`
+  const paymentUpdate = {
+    "payment.status": "checkout_pending",
+    "payment.method": method,
+    "payment.attemptId": attemptId,
+    "payment.startedAt": new Date(),
+    "payment.checkoutUrl": null,
+    updatedAt: new Date(),
+  }
+  if (method === "sslcommerz") {
+    paymentUpdate["payment.transactionId"] = transactionId
+  }
+
+  const reservation = await bookingCollection.updateOne(
+    {
+      _id: bookingId,
+      customerId: req.customerId,
+      status: "completed",
+      "payment.status": "due",
+    },
+    { $set: paymentUpdate }
+  )
+
+  if (!reservation.matchedCount) {
+    return res
+      .status(409)
+      .json({ error: "A payment attempt is already in progress" })
+  }
+
+  let checkout
+  try {
+    checkout =
+      method === "stripe"
+        ? await createStripeCheckout(booking, booking._id.toString(), attemptId)
+        : await createSslCommerzCheckout(
+            booking,
+            booking._id.toString(),
+            transactionId
+          )
+  } catch {
+    await releasePaymentAttempt(bookingId, attemptId)
+    return res.status(502).json({ error: "Could not start online checkout" })
+  }
+
+  if (checkout.error) {
+    await releasePaymentAttempt(bookingId, attemptId)
+    return res.status(checkout.status).json({ error: checkout.error })
+  }
+
+  await bookingCollection.updateOne(
+    {
+      _id: bookingId,
+      customerId: req.customerId,
+      "payment.attemptId": attemptId,
+    },
+    {
+      $set: {
+        "payment.checkoutUrl": checkout.checkoutUrl,
+        ...(checkout.checkoutSessionId
+          ? { "payment.checkoutSessionId": checkout.checkoutSessionId }
+          : {}),
+        updatedAt: new Date(),
+      },
+    }
+  )
+
+  return res.json({ checkoutUrl: checkout.checkoutUrl })
+})
+
 async function findUserById(userId) {
   const alternatives = [{ _id: userId }, { id: userId }]
   if (ObjectId.isValid(userId)) {
@@ -197,10 +453,28 @@ function isHttpUrl(value) {
     return false
   }
 }
+
+async function releasePaymentAttempt(bookingId, attemptId) {
+  await bookingCollection.updateOne(
+    { _id: bookingId, "payment.attemptId": attemptId },
+    {
+      $set: {
+        "payment.status": "due",
+        "payment.method": null,
+        "payment.checkoutUrl": null,
+        updatedAt: new Date(),
+      },
+      $unset: {
+        "payment.attemptId": "",
+        "payment.transactionId": "",
+        "payment.startedAt": "",
+      },
+    }
+  )
+}
+
 function serializeBooking(booking) {
   const { _id, ...bookingData } = booking
   return { ...bookingData, id: _id.toString() }
 }
 
-
-export default router
