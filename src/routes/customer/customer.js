@@ -141,6 +141,16 @@ router.post("/bookings", verifyCustomerToken, async (req, res) => {
   })
 })
 
+router.get("/bookings", verifyCustomerToken, async (req, res) => {
+  const bookings = await bookingCollection
+    .find({ customerId: req.customerId })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray()
+
+  return res.json({ bookings: bookings.map(serializeBooking) })
+})
+
 
 async function findUserById(userId) {
   const alternatives = [{ _id: userId }, { id: userId }]
