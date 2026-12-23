@@ -3,6 +3,7 @@ import "dotenv/config"
 import cors from "cors"
 import express from "express"
 
+import { mongoDatabase } from "./config/database.js"
 import customerRoutes from "./routes/customer/customer.js"
 import managerRoutes from "./routes/manager/manager.js"
 import managerBookingRoutes from "./routes/manager/bookings.js"
@@ -20,10 +21,33 @@ app.get("/", (_req, res) => {
   res.send("Feastora Server is running")
 })
 
+app.get("/api/health", async (_req, res) => {
+  try {
+    await mongoDatabase.command({ ping: 1 })
+    return res.json({ status: "ok", database: "connected" })
+  } catch (error) {
+    console.error("Feastora health check failed:", error)
+    return res.status(503).json({
+      status: "error",
+      database: "disconnected",
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+})
+
 app.use("/api", publicApiRoutes)
 app.use("/api/manager", managerRoutes)
 app.use("/api/manager", managerBookingRoutes)
 app.use("/api/customer", customerRoutes)
 app.use("/api/shared", sharedApiRoutes)
+
+app.use((error, _req, res, _next) => {
+  console.error("Feastora request failed:", error)
+  if (res.headersSent) return
+  res.status(500).json({
+    error: "Internal server error",
+    detail: error instanceof Error ? error.message : String(error),
+  })
+})
 
 export default app
