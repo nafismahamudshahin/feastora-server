@@ -1,30 +1,11 @@
-import jwt from "jsonwebtoken"
-import jwksRsa from "jwks-rsa"
+import { createRemoteJWKSet, jwtVerify } from "jose"
 
 const authOrigin = new URL(process.env.CLIENT_URL ?? "http://localhost:3000")
   .origin
-const jwksClient = jwksRsa({
-  jwksUri: `${authOrigin}/api/auth/jwks`,
-  cache: true,
-  rateLimit: true,
-})
-
-function getSigningKey(header, callback) {
-  if (!header.kid) {
-    return callback(new Error("JWT is missing its signing key ID"))
-  }
-
-  jwksClient.getSigningKey(header.kid, (error, key) => {
-    if (error || !key) {
-      return callback(error ?? new Error("JWT signing key was not found"))
-    }
-
-    callback(null, key.getPublicKey())
-  })
-}
+const jwks = createRemoteJWKSet(new URL(`${authOrigin}/api/auth/jwks`))
 
 export function verifyRoleToken(role) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     const authorization = req.get("authorization")
     const token = authorization?.startsWith("Bearer ")
       ? authorization.slice("Bearer ".length)
@@ -34,32 +15,28 @@ export function verifyRoleToken(role) {
       return res.status(401).json({ error: "Authentication token required" })
     }
 
-    jwt.verify(
-      token,
-      getSigningKey,
-      {
+    try {
+      const { payload } = await jwtVerify(token, jwks, {
         algorithms: ["ES256"],
         issuer: authOrigin,
         audience: authOrigin,
-      },
-      (error, payload) => {
-        if (error || !payload || typeof payload === "string") {
-          return res.status(401).json({ error: "Invalid or expired token" })
-        }
+      })
 
-        if (payload.role !== role) {
-          return res.status(403).json({ error: `${role} access required` })
-        }
-
-        if (typeof payload.sub !== "string") {
-          return res.status(401).json({ error: "Invalid token subject" })
-        }
-
-        req.authenticatedUserId = payload.sub
-        if (role === "manager") req.managerId = payload.sub
-        if (role === "customer") req.customerId = payload.sub
-        next()
+      if (payload.role !== role) {
+        return res.status(403).json({ error: `${role} access required` })
       }
-    )
+
+      if (typeof payload.sub !== "string") {
+        return res.status(401).json({ error: "Invalid token subject" })
+      }
+
+      req.authenticatedUserId = payload.sub
+      if (role === "manager") req.managerId = payload.sub
+      if (role === "customer") req.customerId = payload.sub
+      next()
+    } catch (error) {
+      console.error("Token verification failed:", error)
+      return res.status(401).json({ error: "Invalid or expired token" })
+    }
   }
 }
