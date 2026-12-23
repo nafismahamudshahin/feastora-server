@@ -5,6 +5,7 @@ import express from "express"
 
 import { mongoDatabase } from "./config/database.js"
 import customerRoutes from "./routes/customer/customer.js"
+import savedPackagesRoutes from "./routes/customer/saved-packages.js"
 import managerRoutes from "./routes/manager/manager.js"
 import managerBookingRoutes from "./routes/manager/bookings.js"
 import paymentRoutes from "./routes/payments/payments.js"
@@ -38,6 +39,7 @@ app.get("/api/health", async (_req, res) => {
 app.use("/api", publicApiRoutes)
 app.use("/api/manager", managerRoutes)
 app.use("/api/manager", managerBookingRoutes)
+app.use("/api/customer/saved-packages", savedPackagesRoutes)
 app.use("/api/customer", customerRoutes)
 app.use("/api/shared", sharedApiRoutes)
 
