@@ -76,4 +76,21 @@ router.post("/", verifyCustomerToken, async (req, res) => {
   return res.status(201).json(await getSavedState(req.customerId))
 })
 
+router.delete("/:packageId", verifyCustomerToken, async (req, res) => {
+  const packageId = req.params.packageId
+  if (!ObjectId.isValid(packageId)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  await savedCollection.updateOne(
+    { _id: savedDocumentId(req.customerId) },
+    {
+      $pull: { packageIds: packageId },
+      $set: { updatedAt: new Date() },
+    }
+  )
+
+  return res.json(await getSavedState(req.customerId))
+})
+
 export default router
