@@ -1,6 +1,6 @@
 # Feastora Server
 
-Express backend for Feastora with Better Auth email/password authentication, MongoDB persistence, optional Google sign-in, and reusable session and role middleware. Other application API routes are not implemented yet.
+Express backend for Feastora APIs and MongoDB persistence. Authentication is hosted by the Next.js frontend; the backend verifies Better Auth JWTs and requires the manager role.
 
 ## Getting started
 
@@ -10,27 +10,18 @@ cp .env.example .env
 npm run dev
 ```
 
-Set `MONGODB_URI` to your MongoDB Atlas connection string; the server uses the `feastora` database. Replace `BETTER_AUTH_SECRET` with a secure random value of at least 32 characters. The server listens on `http://localhost:5000` by default. Set `CLIENT_URL` to the frontend origin. Google sign-in is enabled when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set.
+Set `MONGODB_URI` to your MongoDB Atlas connection string; the server uses the `feastora` database. Set `CLIENT_URL` to the frontend origin so the backend can fetch Better Auth's JWKS. The server listens on `http://localhost:5000` by default.
 
-Better Auth endpoints are mounted at `/api/auth/*`, including email/password sign-up, sign-in, sign-out, and session operations. New users receive the `customer` role; the role is server-owned and cannot be set during registration. Use `requireAuth` and `requireRole` from `src/middleware/require-auth.js` to protect future Express routes.
-
-For the Next.js frontend, set `NEXT_PUBLIC_AUTH_URL=http://localhost:5000` and import `authClient` from `lib/auth-client`.
+The public catering catalog is available at `GET /api/packages`; it returns all packages, or accepts `?limit=4` for the latest four by `updatedAt`. Manager package APIs under `/api/manager/packages` require a valid Better Auth JWT with the `manager` role. Packages are stored in the `cateringPackages` collection and scoped to the token subject.
 
 ## Structure
 
 ```text
 src/
-  auth/          Better Auth configuration
-  config/        Environment and database configuration
-  controllers/   Request handlers
-  middleware/    Express middleware
-  models/        Database models
-  routes/        API route definitions
-  services/      Business logic
-  utils/         Shared helpers
-  app.js         Express application and Better Auth handler
-  server.js      Server startup
+  app.js                Express app and manager package routes
+  server.js             Server startup
+  config/database.js    MongoDB connection
+  middleware/           JWT verification and manager-role checks
 ```
 
-The placeholder folders are for future implementation; no API endpoints or database models are included.
 # feastora-server
