@@ -151,6 +151,166 @@ router.get("/bookings", verifyCustomerToken, async (req, res) => {
   return res.json({ bookings: bookings.map(serializeBooking) })
 })
 
+router.get("/reviews/eligibility", verifyCustomerToken, async (req, res) => {
+  const packageId = req.query.packageId
+  if (packageId !== undefined && !ObjectId.isValid(packageId)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  let eligiblePackageBookings = []
+  if (typeof packageId === "string") {
+    const bookings = await bookingCollection
+      .find({
+        customerId: req.customerId,
+        packageId,
+        status: "completed",
+        "payment.status": "paid",
+      })
+      .sort({ eventDate: -1 })
+      .toArray()
+    const bookingIds = bookings.map((booking) => booking._id.toString())
+    const existingReviews = bookingIds.length
+      ? await reviewCollection
+          .find(
+            { type: "package", bookingId: { $in: bookingIds } },
+            { projection: { bookingId: 1 } },
+          )
+          .toArray()
+      : []
+    const reviewedBookingIds = new Set(
+      existingReviews.map((review) => review.bookingId),
+    )
+
+    eligiblePackageBookings = bookings
+      .filter((booking) => !reviewedBookingIds.has(booking._id.toString()))
+      .map((booking) => ({
+        id: booking._id.toString(),
+        eventDate: booking.eventDate,
+      }))
+  }
+
+  const [completedPaidEvents, existingCompanyReview] = await Promise.all([
+    bookingCollection.countDocuments({
+      customerId: req.customerId,
+      status: "completed",
+      "payment.status": "paid",
+    }),
+    reviewCollection.findOne({
+      type: "company",
+      customerId: req.customerId,
+    }),
+  ])
+
+  return res.json({
+    eligiblePackageBookings,
+    company: {
+      completedPaidEvents,
+      hasReviewed: Boolean(existingCompanyReview),
+      canReview: completedPaidEvents >= 2 && !existingCompanyReview,
+    },
+  })
+})
+
+router.post("/reviews/packages", verifyCustomerToken, async (req, res) => {
+  const { bookingId, rating, comment } = req.body ?? {}
+  if (!ObjectId.isValid(bookingId)) {
+    return res.status(400).json({ error: "Invalid booking ID" })
+  }
+
+  const normalizedComment = typeof comment === "string" ? comment.trim() : ""
+  if (
+    !Number.isInteger(rating) ||
+    rating < 1 ||
+    rating > 5 ||
+    normalizedComment.length < 3 ||
+    normalizedComment.length > 1000
+  ) {
+    return res.status(400).json({
+      error: "Provide a 1–5 star rating and a review between 3 and 1000 characters",
+    })
+  }
+
+  const booking = await bookingCollection.findOne({
+    _id: new ObjectId(bookingId),
+    customerId: req.customerId,
+    status: "completed",
+    "payment.status": "paid",
+  })
+  if (!booking) {
+    return res.status(403).json({
+      error: "A package review is available after you complete and pay for the event",
+    })
+  }
+
+  const review = {
+    _id: `package-review:${booking._id.toString()}`,
+    type: "package",
+    packageId: booking.packageId,
+    bookingId: booking._id.toString(),
+    customerId: req.customerId,
+    rating,
+    comment: normalizedComment,
+    createdAt: new Date(),
+  }
+
+  try {
+    await reviewCollection.insertOne(review)
+  } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ error: "You already reviewed this event" })
+    }
+    throw error
+  }
+
+  return res.status(201).json({ review: { id: review._id } })
+})
+
+router.post("/reviews/company", verifyCustomerToken, async (req, res) => {
+  const { rating, comment } = req.body ?? {}
+  const normalizedComment = typeof comment === "string" ? comment.trim() : ""
+  if (
+    !Number.isInteger(rating) ||
+    rating < 1 ||
+    rating > 5 ||
+    normalizedComment.length < 3 ||
+    normalizedComment.length > 1000
+  ) {
+    return res.status(400).json({
+      error: "Provide a 1–5 star rating and a review between 3 and 1000 characters",
+    })
+  }
+
+  const completedPaidEvents = await bookingCollection.countDocuments({
+    customerId: req.customerId,
+    status: "completed",
+    "payment.status": "paid",
+  })
+  if (completedPaidEvents < 2) {
+    return res.status(403).json({
+      error: "Complete and pay for at least two events before reviewing Feastora",
+    })
+  }
+
+  const review = {
+    _id: `company-review:${req.customerId}`,
+    type: "company",
+    customerId: req.customerId,
+    rating,
+    comment: normalizedComment,
+    createdAt: new Date(),
+  }
+
+  try {
+    await reviewCollection.insertOne(review)
+  } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ error: "You have already reviewed Feastora" })
+    }
+    throw error
+  }
+
+  return res.status(201).json({ review: { id: review._id } })
+})
 
 router.post(
   "/bookings/:id/payment/verify",
@@ -478,3 +638,4 @@ function serializeBooking(booking) {
   return { ...bookingData, id: _id.toString() }
 }
 
+export default router
