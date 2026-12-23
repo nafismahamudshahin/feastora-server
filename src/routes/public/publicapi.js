@@ -222,5 +222,86 @@ router.get("/packages/:id", async (req, res) => {
   })
 })
 
+router.get("/reviews/company", async (_req, res) => {
+  return res.json(await getPublicReviews({ type: "company" }))
+})
+
+router.get("/reviews/packages/:id", async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  return res.json(
+    await getPublicReviews({
+      type: "package",
+      packageId: new ObjectId(req.params.id).toString(),
+    }),
+  )
+})
+
+async function getPublicReviews(filter) {
+  const [documents, summaries] = await Promise.all([
+    reviewCollection
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .toArray(),
+    reviewCollection
+      .aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: null,
+            reviewCount: { $sum: 1 },
+            averageRating: { $avg: "$rating" },
+          },
+        },
+      ])
+      .toArray(),
+  ])
+  const customerIds = [...new Set(documents.map((review) => review.customerId))]
+  const userConditions = customerIds.flatMap((id) => [
+    { _id: id },
+    { id },
+    ...(ObjectId.isValid(id) ? [{ _id: new ObjectId(id) }] : []),
+  ])
+  const users = userConditions.length
+    ? await userCollection
+        .find(
+          { $or: userConditions },
+          { projection: { id: 1, name: 1, image: 1 } },
+        )
+        .toArray()
+    : []
+  const usersById = new Map(
+    users.flatMap((user) => {
+      const ids = [user.id, user._id?.toString()].filter(Boolean)
+      return ids.map((id) => [id, user])
+    }),
+  )
+  const summary = summaries[0]
+
+  return {
+    reviews: documents.map((review) => {
+      const author = usersById.get(review.customerId)
+      return {
+        id: review._id.toString(),
+        rating: review.rating,
+        comment: review.comment,
+        createdAt: review.createdAt,
+        author: {
+          name: author?.name || "Feastora customer",
+          image: author?.image || null,
+        },
+      }
+    }),
+    reviewCount: summary?.reviewCount ?? 0,
+    averageRating: summary ? Math.round(summary.averageRating * 10) / 10 : 0,
+  }
+}
+
+function escapeRegularExpression(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
 
 export default router
