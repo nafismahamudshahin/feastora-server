@@ -48,4 +48,32 @@ router.get("/", verifyCustomerToken, async (req, res) => {
   return res.json(await getSavedState(req.customerId))
 })
 
+router.post("/", verifyCustomerToken, async (req, res) => {
+  const packageId = req.body?.packageId
+  if (typeof packageId !== "string" || !ObjectId.isValid(packageId)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const exists = await packageCollection.findOne(
+    { _id: new ObjectId(packageId) },
+    { projection: { _id: 1 } }
+  )
+  if (!exists) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  const now = new Date()
+  await savedCollection.updateOne(
+    { _id: savedDocumentId(req.customerId) },
+    {
+      $addToSet: { packageIds: packageId },
+      $setOnInsert: { customerId: req.customerId, createdAt: now },
+      $set: { updatedAt: now },
+    },
+    { upsert: true }
+  )
+
+  return res.status(201).json(await getSavedState(req.customerId))
+})
+
 export default router
