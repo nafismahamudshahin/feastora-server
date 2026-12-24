@@ -43,21 +43,38 @@ async function callGemini(apiKey, catalog, messages) {
     },
   ]
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        contents,
-        generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
-      }),
-    }
-  )
+  const models = [
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-2.5-flash-lite",
+  ]
+  let lastError = ""
 
-  if (!response.ok) {
-    throw new Error(`Gemini request failed with ${response.status}`)
+  for (const model of models) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          contents,
+          generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
+        }),
+      }
+    )
+
+    if (!response.ok) {
+      lastError = await response.text()
+      continue
+    }
+
+    const data = await response.json()
+    const text = data?.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text ?? "")
+      .join("")
+    if (text) return text
   }
+
 
   const data = await response.json()
   const text = data?.candidates?.[0]?.content?.parts
