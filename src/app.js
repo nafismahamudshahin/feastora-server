@@ -37,7 +37,7 @@ app.get("/api/health", async (_req, res) => {
   }
 })
 
-app.use("/api/ai", aiAssistantRoutes)
+app.use("/api/ai/assistant", aiAssistantRoutes)
 app.use("/api", publicApiRoutes)
 app.use("/api/manager", managerRoutes)
 app.use("/api/manager", managerBookingRoutes)
