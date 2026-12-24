@@ -124,13 +124,7 @@ async function callGemini(apiKey, catalog, messages) {
     if (text) return text
   }
 
-
-  const data = await response.json()
-  const text = data?.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text ?? "")
-    .join("")
-  if (!text) throw new Error("Gemini returned an empty response")
-  return text
+  throw new Error(`Gemini request failed: ${lastError.slice(0, 300)}`)
 }
 
 async function callOpenAI(apiKey, catalog, messages) {
@@ -176,17 +170,17 @@ router.post("/", async (req, res) => {
 
   const history = Array.isArray(req.body?.history)
     ? req.body.history
-        .filter(
-          (item) =>
-            item &&
-            (item.role === "user" || item.role === "assistant") &&
-            typeof item.content === "string"
-        )
-        .slice(-6)
-        .map((item) => ({
-          role: item.role,
-          content: item.content.slice(0, 1000),
-        }))
+      .filter(
+        (item) =>
+          item &&
+          (item.role === "user" || item.role === "assistant") &&
+          typeof item.content === "string"
+      )
+      .slice(-6)
+      .map((item) => ({
+        role: item.role,
+        content: item.content.slice(0, 1000),
+      }))
     : []
 
   const documents = await packageCollection
@@ -220,26 +214,26 @@ router.post("/", async (req, res) => {
   try {
     const { text, provider } = geminiKey
       ? {
-          text: await callGemini(geminiKey, catalog, [
-            ...history,
-            { role: "user", content: message },
-          ]),
-          provider: "Gemini",
-        }
+        text: await callGemini(geminiKey, catalog, [
+          ...history,
+          { role: "user", content: message },
+        ]),
+        provider: "Gemini",
+      }
       : {
-          text: await callOpenAI(openaiKey, catalog, [
-            ...history,
-            { role: "user", content: message },
-          ]),
-          provider: "GPT",
-        }
+        text: await callOpenAI(openaiKey, catalog, [
+          ...history,
+          { role: "user", content: message },
+        ]),
+        provider: "GPT",
+      }
 
     const parsed = stripJson(text) ?? {}
     const validIds = new Set(catalog.map((item) => item.id))
     const packageIds = Array.isArray(parsed.packageIds)
       ? parsed.packageIds
-          .filter((id) => typeof id === "string" && validIds.has(id))
-          .slice(0, 3)
+        .filter((id) => typeof id === "string" && validIds.has(id))
+        .slice(0, 3)
       : []
 
     return res.json({
