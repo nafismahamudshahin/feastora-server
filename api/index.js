@@ -1,23 +1,22 @@
-let startupPromise = null
+import app from "../src/app.js"
 
-async function getApp() {
-  if (!startupPromise) {
-    startupPromise = (async () => {
-      const { default: app } = await import("../src/app.js")
-      const { connectToDatabase } = await import("../src/config/database.js")
-      await connectToDatabase()
-      return app
-    })().catch((error) => {
-      startupPromise = null
-      throw error
-    })
+let connectionPromise = null
+
+async function ensureDatabaseConnection() {
+  if (!connectionPromise) {
+    connectionPromise = import("../src/config/database.js")
+      .then(({ connectToDatabase }) => connectToDatabase())
+      .catch((error) => {
+        connectionPromise = null
+        throw error
+      })
   }
-  return startupPromise
+  return connectionPromise
 }
 
 export default async function handler(req, res) {
   try {
-    const app = await getApp()
+    await ensureDatabaseConnection()
     return app(req, res)
   } catch (error) {
     console.error("Feastora server startup error:", error)

@@ -4,6 +4,7 @@ import cors from "cors"
 import express from "express"
 
 import { mongoDatabase } from "./config/database.js"
+import aiAssistantRoutes from "./routes/ai/assistant.js"
 import customerRoutes from "./routes/customer/customer.js"
 import savedPackagesRoutes from "./routes/customer/saved-packages.js"
 import managerRoutes from "./routes/manager/manager.js"
@@ -25,7 +26,7 @@ app.get("/", (_req, res) => {
 app.get("/api/health", async (_req, res) => {
   try {
     await mongoDatabase.command({ ping: 1 })
-    return res.json({ status: "ok", database: "connected" })
+    return res.json({ status: "ok", database: "connected", version: "ai-v1" })
   } catch (error) {
     console.error("Feastora health check failed:", error)
     return res.status(503).json({
@@ -36,6 +37,7 @@ app.get("/api/health", async (_req, res) => {
   }
 })
 
+app.use("/api/ai", aiAssistantRoutes)
 app.use("/api", publicApiRoutes)
 app.use("/api/manager", managerRoutes)
 app.use("/api/manager", managerBookingRoutes)
