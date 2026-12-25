@@ -1,6 +1,10 @@
 import express from "express"
 
 import { mongoDatabase } from "../../config/database.js"
+import {
+  PUBLIC_PACKAGE_HIDDEN_FIELDS,
+  getPackageVisibilityCondition,
+} from "../../services/manager-suspension.js"
 
 const router = express.Router()
 const packageCollection = mongoDatabase.collection("cateringPackages")
@@ -183,8 +187,9 @@ router.post("/", async (req, res) => {
       }))
     : []
 
+  const packageFilter = await getPackageVisibilityCondition()
   const documents = await packageCollection
-    .find({}, { projection: { managerId: 0, demoBatchId: 0 } })
+    .find(packageFilter, { projection: PUBLIC_PACKAGE_HIDDEN_FIELDS })
     .limit(100)
     .toArray()
   const catalog = documents.map(({ _id, ...item }) => ({
