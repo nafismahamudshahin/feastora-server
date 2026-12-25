@@ -4,6 +4,7 @@ import { ObjectId } from "mongodb"
 
 import { mongoDatabase } from "../../config/database.js"
 import { verifyCustomerToken } from "../../middleware/verify-customer-token.js"
+import { isPackageCurrentlyHidden } from "../../services/manager-suspension.js"
 import {
   createSslCommerzCheckout,
   createStripeCheckout,
@@ -76,7 +77,10 @@ router.post("/bookings", verifyCustomerToken, async (req, res) => {
     return res.status(404).json({ error: "Package not found" })
   }
 
-  if (typeof selectedPackage.managerId !== "string") {
+  if (
+    !selectedPackage.managerId ||
+    (await isPackageCurrentlyHidden(selectedPackage))
+  ) {
     return res
       .status(409)
       .json({ error: "This package is not currently available for booking" })
@@ -454,6 +458,75 @@ router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
       })
     }
 
+    const rawDetails = req.body?.manualDetails
+    let manualDetails = null
+
+    if (rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)) {
+      const allowedChannels = new Set(["bkash", "nagad", "rocket", "bank", "cash"])
+      const channel =
+        typeof rawDetails.channel === "string"
+          ? rawDetails.channel.trim().toLowerCase()
+          : ""
+      const senderName =
+        typeof rawDetails.senderName === "string"
+          ? rawDetails.senderName.trim()
+          : ""
+      const senderNumber =
+        typeof rawDetails.senderNumber === "string"
+          ? rawDetails.senderNumber.trim()
+          : ""
+      const transactionId =
+        typeof rawDetails.transactionId === "string"
+          ? rawDetails.transactionId.trim()
+          : ""
+      const paidDate =
+        typeof rawDetails.paidDate === "string" && rawDetails.paidDate.trim()
+          ? rawDetails.paidDate.trim()
+          : ""
+      const note =
+        typeof rawDetails.note === "string" ? rawDetails.note.trim() : ""
+
+      if (!allowedChannels.has(channel)) {
+        return res.status(400).json({
+          error: "Choose a valid manual payment channel",
+        })
+      }
+      if (!senderName || senderName.length > 100) {
+        return res.status(400).json({
+          error: "Enter the sender name (100 characters or fewer)",
+        })
+      }
+      if (channel !== "cash" && (!senderNumber || senderNumber.length > 60)) {
+        return res.status(400).json({
+          error: "Enter the sender phone or bank account number",
+        })
+      }
+      if (channel !== "cash" && (!transactionId || transactionId.length > 100)) {
+        return res.status(400).json({
+          error: "Enter the transaction ID for this payment",
+        })
+      }
+      if (senderNumber.length > 60 || transactionId.length > 100 || note.length > 400) {
+        return res.status(400).json({
+          error: "One or more manual payment fields are too long",
+        })
+      }
+
+      manualDetails = {
+        channel,
+        senderName,
+        ...(senderNumber ? { senderNumber } : {}),
+        ...(transactionId ? { transactionId } : {}),
+        ...(paidDate ? { paidDate } : {}),
+        ...(note ? { note } : {}),
+      }
+    } else {
+      return res.status(400).json({
+        error: "Provide your manual payment information before submitting",
+      })
+    }
+
+    const now = new Date()
     const manualRequest = await bookingCollection.updateOne(
       {
         _id: bookingId,
@@ -465,8 +538,12 @@ router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
         $set: {
           "payment.status": "manual_pending",
           "payment.method": "manual",
-          "payment.requestedAt": new Date(),
-          updatedAt: new Date(),
+          "payment.requestedAt": now,
+          "payment.manualDetails": manualDetails,
+          ...(manualDetails.transactionId
+            ? { "payment.providerReference": manualDetails.transactionId }
+            : {}),
+          updatedAt: now,
         },
       }
     )
