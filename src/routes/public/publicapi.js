@@ -2,6 +2,11 @@ import express from "express"
 import { ObjectId } from "mongodb"
 
 import { mongoDatabase } from "../../config/database.js"
+import {
+  PUBLIC_PACKAGE_HIDDEN_FIELDS,
+  getPackageVisibilityCondition,
+  isPackageCurrentlyHidden,
+} from "../../services/manager-suspension.js"
 
 const router = express.Router()
 const packageCollection = mongoDatabase.collection("cateringPackages")
@@ -101,7 +106,8 @@ router.get("/packages", async (req, res) => {
       .json({ error: "Sort must be recent, price-low, or price-high" })
   }
 
-  const conditions = []
+  const visibilityCondition = await getPackageVisibilityCondition()
+  const conditions = [visibilityCondition]
   const searchTerms = search.split(/\s+/).filter(Boolean)
 
   if (searchTerms.length) {
@@ -139,36 +145,36 @@ router.get("/packages", async (req, res) => {
   }
 
   const filter = conditions.length ? { $and: conditions } : {}
+  const facetPipeline = [
+    { $match: visibilityCondition },
+    {
+      $facet: {
+        categories: [
+          { $group: { _id: "$category", count: { $sum: 1 } } },
+          { $sort: { _id: 1 } },
+        ],
+        prices: [
+          {
+            $group: {
+              _id: null,
+              min: { $min: "$pricePerPerson" },
+              max: { $max: "$pricePerPerson" },
+            },
+          },
+        ],
+      },
+    },
+  ]
   const [total, facetResults] = await Promise.all([
     packageCollection.countDocuments(filter),
-    packageCollection
-      .aggregate([
-        {
-          $facet: {
-            categories: [
-              { $group: { _id: "$category", count: { $sum: 1 } } },
-              { $sort: { _id: 1 } },
-            ],
-            prices: [
-              {
-                $group: {
-                  _id: null,
-                  min: { $min: "$pricePerPerson" },
-                  max: { $max: "$pricePerPerson" },
-                },
-              },
-            ],
-          },
-        },
-      ])
-      .toArray(),
+    packageCollection.aggregate(facetPipeline).toArray(),
   ])
   const totalPages = requestedLimit
     ? Math.max(1, Math.ceil(total / requestedLimit))
     : 1
   const page = Math.min(requestedPage, totalPages)
   let cursor = packageCollection
-    .find(filter, { projection: { managerId: 0, demoBatchId: 0 } })
+    .find(filter, { projection: PUBLIC_PACKAGE_HIDDEN_FIELDS })
     .sort(sortOptions[sort])
 
   if (requestedLimit !== undefined) {
@@ -209,14 +215,26 @@ router.get("/packages/:id", async (req, res) => {
 
   const packageDocument = await packageCollection.findOne(
     { _id: new ObjectId(req.params.id) },
-    { projection: { managerId: 0, demoBatchId: 0 } }
+    { projection: { demoBatchId: 0 } }
   )
 
-  if (!packageDocument) {
+  if (!packageDocument || (await isPackageCurrentlyHidden(packageDocument))) {
     return res.status(404).json({ error: "Package not found" })
   }
 
-  const { _id, ...managerPackage } = packageDocument
+  const {
+    _id,
+    managerId: _ignoredManagerId,
+    adminHidden: _ignoredHidden,
+    adminHiddenAt: _ignoredHiddenAt,
+    adminHiddenBy: _ignoredHiddenBy,
+    adminHiddenReason: _ignoredHiddenReason,
+    managerSuspended: _ignoredManagerSuspended,
+    managerSuspendedType: _ignoredManagerSuspendedType,
+    managerSuspendedAt: _ignoredManagerSuspendedAt,
+    managerSuspendedUntil: _ignoredManagerSuspendedUntil,
+    ...managerPackage
+  } = packageDocument
   return res.json({
     package: { ...managerPackage, id: _id.toString() },
   })
@@ -229,6 +247,22 @@ router.get("/reviews/company", async (_req, res) => {
 router.get("/reviews/packages/:id", async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
     return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const packageDocument = await packageCollection.findOne(
+    { _id: new ObjectId(req.params.id) },
+    {
+      projection: {
+        managerId: 1,
+        adminHidden: 1,
+        managerSuspended: 1,
+        managerSuspendedType: 1,
+        managerSuspendedUntil: 1,
+      },
+    }
+  )
+  if (!packageDocument || (await isPackageCurrentlyHidden(packageDocument))) {
+    return res.json({ reviews: [], reviewCount: 0, averageRating: 0 })
   }
 
   return res.json(
