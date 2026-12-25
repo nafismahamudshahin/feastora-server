@@ -3,26 +3,55 @@ import { ObjectId } from "mongodb"
 
 import { mongoDatabase } from "../../config/database.js"
 import { verifyManagerToken } from "../../middleware/verify-manager-token.js"
+import { getManagerSuspensionStatus } from "../../services/manager-suspension.js"
 
 const router = express.Router()
 const packageCollection = mongoDatabase.collection("cateringPackages")
 
+function formatSuspendedMessage(suspension) {
+  if (suspension.type === "lifetime") {
+    return "Your manager account is suspended permanently. Your packages are hidden from the public site."
+  }
+  const untilLabel = suspension.until
+    ? new Date(suspension.until).toLocaleDateString("en-US", {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      })
+    : null
+  return untilLabel
+    ? `Your manager account is suspended until ${untilLabel}. Your packages are hidden from the public site.`
+    : "Your manager account is currently suspended. Your packages are hidden from the public site."
+}
+
 router.get("/packages", verifyManagerToken, async (req, res) => {
-  const packages = await packageCollection
-    .find({ managerId: req.managerId })
-    .sort({ createdAt: -1 })
-    .limit(100)
-    .toArray()
+  const [packages, suspension] = await Promise.all([
+    packageCollection
+      .find({ managerId: req.managerId })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .toArray(),
+    getManagerSuspensionStatus(req.managerId),
+  ])
 
   res.json({
     packages: packages.map(({ _id, ...managerPackage }) => ({
       ...managerPackage,
       id: _id.toString(),
     })),
+    suspension,
   })
 })
 
 router.post("/packages", verifyManagerToken, async (req, res) => {
+  const suspension = await getManagerSuspensionStatus(req.managerId)
+  if (suspension.active) {
+    return res.status(403).json({
+      error: formatSuspendedMessage(suspension),
+      suspension,
+    })
+  }
+
   const packageData = normalizePackageData(req.body)
   if (!packageData) {
     return res.status(400).json({ error: "Invalid package details" })
@@ -68,6 +97,14 @@ router.get("/packages/:id", verifyManagerToken, async (req, res) => {
 router.patch("/packages/:id", verifyManagerToken, async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
     return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const suspension = await getManagerSuspensionStatus(req.managerId)
+  if (suspension.active) {
+    return res.status(403).json({
+      error: formatSuspendedMessage(suspension),
+      suspension,
+    })
   }
 
   const packageData = normalizePackageData(req.body)
