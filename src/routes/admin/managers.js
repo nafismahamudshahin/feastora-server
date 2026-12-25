@@ -325,4 +325,128 @@ router.get("/", verifyAdminToken, async (req, res) => {
   })
 })
 
+router.patch("/:id/suspension", verifyAdminToken, async (req, res) => {
+  const managerId = typeof req.params.id === "string" ? req.params.id.trim() : ""
+  if (!managerId || managerId.length > 128) {
+    return res.status(400).json({ error: "Invalid manager ID" })
+  }
+
+  const filter = buildManagerLookupFilter(managerId)
+  const manager = await userCollection.findOne(filter, {
+    projection: {
+      id: 1,
+      name: 1,
+      email: 1,
+      image: 1,
+      phoneNumber: 1,
+      location: 1,
+      bio: 1,
+      createdAt: 1,
+      suspension: 1,
+    },
+  })
+
+  if (!manager) {
+    return res.status(404).json({ error: "Manager not found" })
+  }
+
+  const action = req.body?.action
+  if (action !== "suspend" && action !== "unsuspend") {
+    return res
+      .status(400)
+      .json({ error: "Action must be either suspend or unsuspend" })
+  }
+
+  const now = new Date()
+  let update
+
+  if (action === "unsuspend") {
+    update = {
+      $unset: { suspension: "" },
+    }
+  } else {
+    const type = req.body?.type
+    if (type !== "temporary" && type !== "lifetime") {
+      return res
+        .status(400)
+        .json({ error: "Suspension type must be temporary or lifetime" })
+    }
+
+    const reason =
+      typeof req.body?.reason === "string" ? req.body.reason.trim() : ""
+    if (reason.length > 300) {
+      return res
+        .status(400)
+        .json({ error: "Reason must be 300 characters or fewer" })
+    }
+
+    let days = null
+    let until = null
+
+    if (type === "temporary") {
+      const parsedDays = req.body?.days
+      if (
+        !Number.isInteger(parsedDays) ||
+        parsedDays < 1 ||
+        parsedDays > MAX_SUSPENSION_DAYS
+      ) {
+        return res.status(400).json({
+          error: `Choose between 1 and ${MAX_SUSPENSION_DAYS} suspension days`,
+        })
+      }
+      days = parsedDays
+      until = new Date(now.getTime() + days * DAY_MS)
+    }
+
+    update = {
+      $set: {
+        suspension: {
+          active: true,
+          type,
+          days,
+          suspendedAt: now,
+          until,
+          reason,
+          suspendedBy: req.authenticatedUserId,
+        },
+      },
+    }
+  }
+
+  await userCollection.updateOne(filter, update)
+
+  const updatedManager = await userCollection.findOne(filter, {
+    projection: {
+      id: 1,
+      name: 1,
+      email: 1,
+      image: 1,
+      phoneNumber: 1,
+      location: 1,
+      bio: 1,
+      createdAt: 1,
+      suspension: 1,
+    },
+  })
+
+  const idKeys = getManagerIdKeys(updatedManager)
+  await syncManagerPackagesSuspension(
+    idKeys,
+    action === "unsuspend" ? null : updatedManager.suspension,
+    now
+  )
+  const { packageCounts, bookingCounts } = await getCountsByManagerId(idKeys)
+  const serialized = serializeManager(
+    updatedManager,
+    packageCounts,
+    bookingCounts,
+    now
+  )
+
+  return res.json({
+    manager: serialized,
+    affectedPackageCount: serialized.packageCount,
+  })
+})
+
 export default router
