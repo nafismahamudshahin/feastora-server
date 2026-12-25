@@ -3,6 +3,11 @@ import { ObjectId } from "mongodb"
 
 import { mongoDatabase } from "../../config/database.js"
 import { verifyCustomerToken } from "../../middleware/verify-customer-token.js"
+import {
+  PUBLIC_PACKAGE_HIDDEN_FIELDS,
+  getPackageVisibilityCondition,
+  isPackageCurrentlyHidden,
+} from "../../services/manager-suspension.js"
 
 const router = express.Router()
 const savedCollection = mongoDatabase.collection("savedPackages")
@@ -23,11 +28,14 @@ async function getSavedState(customerId) {
   const objectIds = packageIds
     .filter((id) => ObjectId.isValid(id))
     .map((id) => new ObjectId(id))
+  const visibilityCondition = await getPackageVisibilityCondition()
   const packages = objectIds.length
     ? await packageCollection
         .find(
-          { _id: { $in: objectIds } },
-          { projection: { managerId: 0, demoBatchId: 0 } }
+          {
+            $and: [{ _id: { $in: objectIds } }, visibilityCondition],
+          },
+          { projection: PUBLIC_PACKAGE_HIDDEN_FIELDS }
         )
         .toArray()
     : []
@@ -56,9 +64,18 @@ router.post("/", verifyCustomerToken, async (req, res) => {
 
   const exists = await packageCollection.findOne(
     { _id: new ObjectId(packageId) },
-    { projection: { _id: 1 } }
+    {
+      projection: {
+        _id: 1,
+        managerId: 1,
+        adminHidden: 1,
+        managerSuspended: 1,
+        managerSuspendedType: 1,
+        managerSuspendedUntil: 1,
+      },
+    }
   )
-  if (!exists) {
+  if (!exists || (await isPackageCurrentlyHidden(exists))) {
     return res.status(404).json({ error: "Package not found" })
   }
 
