@@ -4,11 +4,15 @@ import cors from "cors"
 import express from "express"
 
 import { mongoDatabase } from "./config/database.js"
+import adminRoutes from "./routes/admin/admin.js"
+import adminManagersRoutes from "./routes/admin/managers.js"
+import adminOverviewRoutes from "./routes/admin/overview.js"
 import aiAssistantRoutes from "./routes/ai/assistant.js"
 import customerRoutes from "./routes/customer/customer.js"
 import savedPackagesRoutes from "./routes/customer/saved-packages.js"
 import managerRoutes from "./routes/manager/manager.js"
 import managerBookingRoutes from "./routes/manager/bookings.js"
+import managerOverviewRoutes from "./routes/manager/overview.js"
 import paymentRoutes from "./routes/payments/payments.js"
 import publicApiRoutes from "./routes/public/publicapi.js"
 import sharedApiRoutes from "./routes/shared/sharedapi.js"
@@ -37,8 +41,12 @@ app.get("/api/health", async (_req, res) => {
   }
 })
 
+app.use("/api/admin/managers", adminManagersRoutes)
+app.use("/api/admin/overview", adminOverviewRoutes)
+app.use("/api/admin", adminRoutes)
 app.use("/api/ai/assistant", aiAssistantRoutes)
 app.use("/api", publicApiRoutes)
+app.use("/api/manager/overview", managerOverviewRoutes)
 app.use("/api/manager", managerRoutes)
 app.use("/api/manager", managerBookingRoutes)
 app.use("/api/customer/saved-packages", savedPackagesRoutes)
