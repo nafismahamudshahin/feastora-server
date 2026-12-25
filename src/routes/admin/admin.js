@@ -576,5 +576,284 @@ router.delete("/packages/:id", verifyAdminToken, async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /api/admin/categories
 // ---------------------------------------------------------------------------
+router.get("/categories", verifyAdminToken, async (req, res) => {
+  const keys = ["search", "sort"]
+  if (hasDuplicateParams(req.query, keys)) {
+    return res.status(400).json({ error: "Query parameters must be provided once" })
+  }
+
+  const parsedSearch = buildSearchTerms(req.query.search)
+  if (parsedSearch.error) {
+    return res.status(400).json({ error: parsedSearch.error })
+  }
+  const sort = (req.query.sort ?? "packages-high").trim().toLowerCase()
+  if (!["packages-high", "bookings-high", "revenue-high", "name"].includes(sort)) {
+    return res.status(400).json({ error: "Invalid sort option" })
+  }
+
+  const [suspendedManagerIds, allPackages, customCategories, bookingGroups] =
+    await Promise.all([
+      getSuspendedManagerIds(),
+      packageCollection
+        .find(
+          {},
+          {
+            projection: {
+              category: 1,
+              pricePerPerson: 1,
+              managerId: 1,
+              adminHidden: 1,
+            },
+          }
+        )
+        .toArray(),
+      categoryCollection.find({}).sort({ name: 1 }).toArray(),
+      bookingCollection
+        .aggregate([
+          { $match: { status: { $ne: "cancelled" } } },
+          {
+            $group: {
+              _id: "$packageId",
+              bookings: { $sum: 1 },
+              revenuePaisa: {
+                $sum: {
+                  $cond: [
+                    { $eq: ["$payment.status", "paid"] },
+                    { $ifNull: ["$totalAmountInPaisa", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+    ])
+
+  const suspendedSet = new Set(suspendedManagerIds)
+  const bookingMap = new Map(bookingGroups.map((item) => [item._id, item]))
+  const categoryMap = new Map()
+  let globalPriceSum = 0
+
+  for (const customCat of customCategories) {
+    const rawName =
+      typeof customCat.name === "string" ? customCat.name.trim() : ""
+    if (!rawName) continue
+    const key = rawName.toLowerCase()
+    categoryMap.set(key, {
+      id: customCat._id.toString(),
+      name: rawName,
+      description:
+        typeof customCat.description === "string" ? customCat.description : "",
+      isCustom: true,
+      createdAt: toIsoString(customCat.createdAt),
+      packageCount: 0,
+      visibleCount: 0,
+      hiddenCount: 0,
+      minPrice: null,
+      maxPrice: null,
+      priceSum: 0,
+      bookingCount: 0,
+      revenuePaisa: 0,
+    })
+  }
+
+  for (const pkg of allPackages) {
+    const rawName =
+      typeof pkg.category === "string" && pkg.category.trim()
+        ? pkg.category.trim()
+        : "Uncategorized"
+    const key = rawName.toLowerCase()
+    const price = Number(pkg.pricePerPerson) || 0
+    globalPriceSum += price
+
+    const pkgManagerId =
+      typeof pkg.managerId === "string"
+        ? pkg.managerId
+        : pkg.managerId instanceof ObjectId
+          ? pkg.managerId.toString()
+          : null
+    const isHidden =
+      pkg.adminHidden === true ||
+      Boolean(pkgManagerId && suspendedSet.has(pkgManagerId))
+    const pkgStats = bookingMap.get(pkg._id.toString())
+
+    if (!categoryMap.has(key)) {
+      categoryMap.set(key, {
+        id: null,
+        name: rawName,
+        description: "",
+        isCustom: false,
+        createdAt: null,
+        packageCount: 0,
+        visibleCount: 0,
+        hiddenCount: 0,
+        minPrice: price,
+        maxPrice: price,
+        priceSum: 0,
+        bookingCount: 0,
+        revenuePaisa: 0,
+      })
+    }
+
+    const entry = categoryMap.get(key)
+    entry.packageCount += 1
+    if (isHidden) entry.hiddenCount += 1
+    else entry.visibleCount += 1
+    entry.minPrice =
+      entry.minPrice === null ? price : Math.min(entry.minPrice, price)
+    entry.maxPrice =
+      entry.maxPrice === null ? price : Math.max(entry.maxPrice, price)
+    entry.priceSum += price
+    entry.bookingCount += pkgStats?.bookings ?? 0
+    entry.revenuePaisa += pkgStats?.revenuePaisa ?? 0
+  }
+
+  const allCategories = [...categoryMap.values()].map((entry) => ({
+    id: entry.id,
+    name: entry.name,
+    description: entry.description,
+    isCustom: entry.isCustom,
+    createdAt: entry.createdAt,
+    packageCount: entry.packageCount,
+    visibleCount: entry.visibleCount,
+    hiddenCount: entry.hiddenCount,
+    minPriceBdt: entry.minPrice !== null ? Math.round(entry.minPrice) : 0,
+    maxPriceBdt: entry.maxPrice !== null ? Math.round(entry.maxPrice) : 0,
+    averagePriceBdt:
+      entry.packageCount > 0 ? Math.round(entry.priceSum / entry.packageCount) : 0,
+    bookingCount: entry.bookingCount,
+    revenueBdt: Math.round(entry.revenuePaisa / 100),
+  }))
+
+  const topCategory =
+    [...allCategories].sort(
+      (a, b) => b.bookingCount - a.bookingCount || b.packageCount - a.packageCount
+    )[0] ?? null
+
+  let filtered = allCategories.filter((cat) => {
+    if (!parsedSearch.terms.length) return true
+    const lower = `${cat.name} ${cat.description}`.toLowerCase()
+    return parsedSearch.terms.every((term) => lower.includes(term.toLowerCase()))
+  })
+
+  filtered.sort((a, b) => {
+    if (sort === "bookings-high") {
+      return b.bookingCount - a.bookingCount || a.name.localeCompare(b.name)
+    }
+    if (sort === "revenue-high") {
+      return b.revenueBdt - a.revenueBdt || a.name.localeCompare(b.name)
+    }
+    if (sort === "name") return a.name.localeCompare(b.name)
+    return b.packageCount - a.packageCount || a.name.localeCompare(b.name)
+  })
+
+  return res.json({
+    stats: {
+      totalCategories: allCategories.length,
+      totalPackages: allPackages.length,
+      averagePriceBdt:
+        allPackages.length > 0
+          ? Math.round(globalPriceSum / allPackages.length)
+          : 0,
+      topCategoryName: topCategory?.name ?? null,
+      topCategoryBookings: topCategory?.bookingCount ?? 0,
+    },
+    categories: filtered,
+  })
+})
+
+// POST /api/admin/categories
+router.post("/categories", verifyAdminToken, async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : ""
+  const description =
+    typeof req.body?.description === "string" ? req.body.description.trim() : ""
+
+  if (name.length < 2 || name.length > 60) {
+    return res
+      .status(400)
+      .json({ error: "Category name must be between 2 and 60 characters" })
+  }
+  if (description.length > 240) {
+    return res
+      .status(400)
+      .json({ error: "Description must be 240 characters or fewer" })
+  }
+
+  const slug = name.toLowerCase()
+  const pattern = `^${escapeRegex(name)}$`
+
+  const [existingCustom, existingPackage] = await Promise.all([
+    categoryCollection.findOne({ slug }),
+    packageCollection.findOne(
+      { category: { $regex: pattern, $options: "i" } },
+      { projection: { _id: 1 } }
+    ),
+  ])
+
+  if (existingCustom || existingPackage) {
+    return res
+      .status(409)
+      .json({ error: `Category "${name}" already exists` })
+  }
+
+  const now = new Date()
+  const document = {
+    name,
+    slug,
+    description,
+    createdBy: req.authenticatedUserId,
+    createdAt: now,
+    updatedAt: now,
+  }
+  const result = await categoryCollection.insertOne(document)
+
+  return res.status(201).json({
+    category: {
+      id: result.insertedId.toString(),
+      name,
+      description,
+      isCustom: true,
+      createdAt: now.toISOString(),
+      packageCount: 0,
+      visibleCount: 0,
+      hiddenCount: 0,
+      minPriceBdt: 0,
+      maxPriceBdt: 0,
+      averagePriceBdt: 0,
+      bookingCount: 0,
+      revenueBdt: 0,
+    },
+  })
+})
+
+// DELETE /api/admin/categories/:id
+router.delete("/categories/:id", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid category ID" })
+  }
+
+  const categoryId = new ObjectId(req.params.id)
+  const existing = await categoryCollection.findOne({ _id: categoryId })
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found" })
+  }
+
+  const usageCount = await packageCollection.countDocuments({
+    category: { $regex: `^${escapeRegex(existing.name)}$`, $options: "i" },
+  })
+  if (usageCount > 0) {
+    return res.status(409).json({
+      error: `Cannot delete "${existing.name}" because ${usageCount} package${usageCount === 1 ? "" : "s"} use it`,
+    })
+  }
+
+  await categoryCollection.deleteOne({ _id: categoryId })
+  return res.json({ deleted: true, id: categoryId.toString() })
+})
+
+// ---------------------------------------------------------------------------
+// GET /api/admin/bookings
+// ---------------------------------------------------------------------------
 
 export default router
