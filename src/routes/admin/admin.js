@@ -1029,5 +1029,214 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /api/admin/transactions
 // ---------------------------------------------------------------------------
+router.get("/transactions", verifyAdminToken, async (req, res) => {
+  const keys = ["search", "status", "method", "sort", "page", "limit"]
+  if (hasDuplicateParams(req.query, keys)) {
+    return res.status(400).json({ error: "Query parameters must be provided once" })
+  }
+
+  const parsedSearch = buildSearchTerms(req.query.search)
+  if (parsedSearch.error) {
+    return res.status(400).json({ error: parsedSearch.error })
+  }
+  const pagination = parsePagination(req.query)
+  if (pagination.error) {
+    return res.status(400).json({ error: pagination.error })
+  }
+
+  const status = (req.query.status ?? "all").trim().toLowerCase()
+  const method = (req.query.method ?? "all").trim().toLowerCase()
+  const sort = (req.query.sort ?? "recent").trim().toLowerCase()
+
+  if (
+    ![
+      "all",
+      "paid",
+      "manual_pending",
+      "checkout_pending",
+      "due",
+      "failed",
+      "refunded",
+      "cancelled",
+    ].includes(status)
+  ) {
+    return res.status(400).json({ error: "Invalid status filter" })
+  }
+  if (!["all", "stripe", "sslcommerz", "manual"].includes(method)) {
+    return res.status(400).json({ error: "Invalid payment method filter" })
+  }
+  if (!["recent", "amount-high", "amount-low"].includes(sort)) {
+    return res.status(400).json({ error: "Invalid sort option" })
+  }
+
+  const [statsFacet, allDocs] = await Promise.all([
+    bookingCollection
+      .aggregate([
+        {
+          $group: {
+            _id: null,
+            paidPaisa: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$payment.status", "paid"] },
+                  { $ifNull: ["$totalAmountInPaisa", 0] },
+                  0,
+                ],
+              },
+            },
+            paidCount: {
+              $sum: { $cond: [{ $eq: ["$payment.status", "paid"] }, 1, 0] },
+            },
+            pendingPaisa: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$status", "completed"] },
+                      {
+                        $in: [
+                          "$payment.status",
+                          ["due", "manual_pending", "checkout_pending"],
+                        ],
+                      },
+                    ],
+                  },
+                  { $ifNull: ["$totalAmountInPaisa", 0] },
+                  0,
+                ],
+              },
+            },
+            manualPendingCount: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$status", "completed"] },
+                      { $eq: ["$payment.status", "manual_pending"] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray(),
+    bookingCollection
+      .find(
+        {},
+        {
+          projection: {
+            _id: 1,
+            status: 1,
+            guestCount: 1,
+            totalAmountInPaisa: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            "customer.name": 1,
+            "customer.email": 1,
+            "package.name": 1,
+            "package.category": 1,
+            "payment.status": 1,
+            "payment.method": 1,
+            "payment.paidAt": 1,
+            "payment.confirmedAt": 1,
+            "payment.providerReference": 1,
+            "payment.transactionId": 1,
+          },
+        }
+      )
+      .toArray(),
+  ])
+
+  const stats = statsFacet[0] ?? {
+    paidPaisa: 0,
+    paidCount: 0,
+    pendingPaisa: 0,
+    manualPendingCount: 0,
+  }
+
+  let transactions = allDocs.map((booking) => {
+    const id = `TXN-${booking._id.toString().slice(-8).toUpperCase()}`
+    const rawDate =
+      booking.payment?.paidAt ??
+      booking.payment?.confirmedAt ??
+      booking.updatedAt ??
+      booking.createdAt
+    return {
+      id,
+      bookingId: booking._id.toString(),
+      customer: booking.customer?.name ?? "Customer",
+      customerEmail: booking.customer?.email ?? "",
+      packageName: booking.package?.name ?? "Catering package",
+      category: booking.package?.category ?? "",
+      method: booking.payment?.method ?? "Unselected",
+      rawPaymentStatus: booking.payment?.status ?? "not_due",
+      bookingStatus: booking.status ?? "requested",
+      status: formatTransactionStatus(booking),
+      providerReference:
+        booking.payment?.providerReference ??
+        booking.payment?.transactionId ??
+        null,
+      guestCount: Number(booking.guestCount) || null,
+      amountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
+      date: toIsoString(rawDate),
+    }
+  })
+
+  // Apply backend filters & search
+  transactions = transactions.filter((item) => {
+    if (status === "cancelled") {
+      if (item.bookingStatus !== "cancelled") return false
+    } else if (status !== "all") {
+      if (item.bookingStatus === "cancelled") return false
+      if (item.rawPaymentStatus !== status) return false
+    }
+    if (method !== "all") {
+      if (item.method.toLowerCase() !== method) return false
+    }
+    if (parsedSearch.terms.length) {
+      const haystack = `${item.id} ${item.customer} ${item.customerEmail} ${item.packageName} ${item.providerReference ?? ""} ${item.method}`.toLowerCase()
+      if (!parsedSearch.terms.every((term) => haystack.includes(term.toLowerCase()))) {
+        return false
+      }
+    }
+    return true
+  })
+
+  transactions.sort((a, b) => {
+    if (sort === "amount-high") return b.amountBdt - a.amountBdt
+    if (sort === "amount-low") return a.amountBdt - b.amountBdt
+    const aTime = a.date ? new Date(a.date).getTime() : 0
+    const bTime = b.date ? new Date(b.date).getTime() : 0
+    return bTime - aTime
+  })
+
+  const total = transactions.length
+  const totalPages = Math.max(1, Math.ceil(total / pagination.limit))
+  const page = Math.min(pagination.page, totalPages)
+  const start = (page - 1) * pagination.limit
+
+  return res.json({
+    stats: {
+      totalCollectedBdt: Math.round(stats.paidPaisa / 100),
+      pendingCollectionBdt: Math.round(stats.pendingPaisa / 100),
+      manualPendingCount: stats.manualPendingCount,
+      averageTransactionBdt:
+        stats.paidCount > 0
+          ? Math.round(stats.paidPaisa / 100 / stats.paidCount)
+          : 0,
+    },
+    transactions: transactions.slice(start, start + pagination.limit),
+    pagination: {
+      page,
+      limit: pagination.limit,
+      total,
+      totalPages,
+    },
+  })
+})
 
 export default router
