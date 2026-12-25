@@ -284,5 +284,297 @@ router.get("/customers", verifyAdminToken, async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /api/admin/packages
 // ---------------------------------------------------------------------------
+router.get("/packages", verifyAdminToken, async (req, res) => {
+  const keys = ["search", "category", "visibility", "sort", "page", "limit"]
+  if (hasDuplicateParams(req.query, keys)) {
+    return res.status(400).json({ error: "Query parameters must be provided once" })
+  }
+
+  const parsedSearch = buildSearchTerms(req.query.search)
+  if (parsedSearch.error) {
+    return res.status(400).json({ error: parsedSearch.error })
+  }
+  const pagination = parsePagination(req.query)
+  if (pagination.error) {
+    return res.status(400).json({ error: pagination.error })
+  }
+
+  const category = (req.query.category ?? "").trim()
+  const visibility = (req.query.visibility ?? "all").trim().toLowerCase()
+  const sort = (req.query.sort ?? "recent").trim().toLowerCase()
+
+  if (!["all", "visible", "hidden", "admin-hidden", "manager-hidden"].includes(visibility)) {
+    return res.status(400).json({ error: "Invalid visibility filter" })
+  }
+  if (!["recent", "price-low", "price-high", "bookings-high"].includes(sort)) {
+    return res.status(400).json({ error: "Invalid sort option" })
+  }
+
+  const [suspendedManagerIds, allPackages, customCategories, managers, bookingGroups] =
+    await Promise.all([
+      getSuspendedManagerIds(),
+      packageCollection
+        .find({}, { projection: { demoBatchId: 0 } })
+        .toArray(),
+      categoryCollection.find({}, { projection: { name: 1 } }).toArray(),
+      userCollection
+        .find(
+          { role: "manager" },
+          { projection: { id: 1, name: 1, email: 1 } }
+        )
+        .toArray(),
+      bookingCollection
+        .aggregate([
+          { $match: { status: { $ne: "cancelled" } } },
+          {
+            $group: {
+              _id: "$packageId",
+              bookings: { $sum: 1 },
+              revenuePaisa: {
+                $sum: {
+                  $cond: [
+                    { $eq: ["$payment.status", "paid"] },
+                    { $ifNull: ["$totalAmountInPaisa", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+    ])
+
+  const suspendedSet = new Set(suspendedManagerIds)
+  const managerById = new Map()
+  for (const manager of managers) {
+    for (const key of getIdKeys(manager)) {
+      managerById.set(key, {
+        name:
+          typeof manager.name === "string" && manager.name.trim()
+            ? manager.name.trim()
+            : "Manager",
+        email: typeof manager.email === "string" ? manager.email : "",
+      })
+    }
+  }
+  const bookingMap = new Map(bookingGroups.map((item) => [item._id, item]))
+
+  let hiddenCount = 0
+  let adminHiddenCount = 0
+  let managerHiddenCount = 0
+  let visibleCount = 0
+  let priceSum = 0
+  const categorySet = new Set()
+
+  for (const customCategory of customCategories) {
+    if (typeof customCategory.name === "string" && customCategory.name.trim()) {
+      categorySet.add(customCategory.name.trim())
+    }
+  }
+
+  const enriched = allPackages.map((pkg) => {
+    const id = pkg._id.toString()
+    const pkgManagerId =
+      typeof pkg.managerId === "string"
+        ? pkg.managerId
+        : pkg.managerId instanceof ObjectId
+          ? pkg.managerId.toString()
+          : null
+    const managerSuspended = Boolean(pkgManagerId && suspendedSet.has(pkgManagerId))
+    const adminHidden = pkg.adminHidden === true
+    const isHidden = adminHidden || managerSuspended
+
+    if (isHidden) hiddenCount += 1
+    else visibleCount += 1
+    if (adminHidden) adminHiddenCount += 1
+    if (managerSuspended) managerHiddenCount += 1
+
+    const pricePerPerson = Number(pkg.pricePerPerson) || 0
+    priceSum += pricePerPerson
+    if (typeof pkg.category === "string" && pkg.category.trim()) {
+      categorySet.add(pkg.category.trim())
+    }
+
+    const owner = pkgManagerId ? managerById.get(pkgManagerId) : null
+    const stats = bookingMap.get(id)
+
+    return {
+      id,
+      name: pkg.name ?? "Untitled package",
+      category: pkg.category ?? "Uncategorized",
+      description: pkg.description ?? "",
+      imageUrl: typeof pkg.imageUrl === "string" ? pkg.imageUrl : null,
+      pricePerPerson,
+      minimumGuests: Number(pkg.minimumGuests) || 1,
+      menuItemCount: Array.isArray(pkg.menuItems) ? pkg.menuItems.length : 0,
+      managerId: pkgManagerId,
+      managerName: owner?.name ?? "Unknown manager",
+      managerEmail: owner?.email ?? "",
+      adminHidden,
+      adminHiddenReason:
+        typeof pkg.adminHiddenReason === "string" ? pkg.adminHiddenReason : "",
+      managerSuspended,
+      isHidden,
+      bookingCount: stats?.bookings ?? 0,
+      revenueBdt: Math.round((stats?.revenuePaisa ?? 0) / 100),
+      updatedAt: toIsoString(pkg.updatedAt ?? pkg.createdAt),
+    }
+  })
+
+  // Server-side search/filter
+  let filtered = enriched.filter((pkg) => {
+    if (visibility === "visible" && pkg.isHidden) return false
+    if (visibility === "hidden" && !pkg.isHidden) return false
+    if (visibility === "admin-hidden" && !pkg.adminHidden) return false
+    if (visibility === "manager-hidden" && !pkg.managerSuspended) return false
+    if (
+      category &&
+      pkg.category.toLowerCase() !== category.toLowerCase()
+    ) {
+      return false
+    }
+    if (parsedSearch.terms.length) {
+      const haystack = `${pkg.name} ${pkg.category} ${pkg.description} ${pkg.managerName} ${pkg.managerEmail}`.toLowerCase()
+      if (!parsedSearch.terms.every((term) => haystack.includes(term.toLowerCase()))) {
+        return false
+      }
+    }
+    return true
+  })
+
+  filtered.sort((a, b) => {
+    if (sort === "price-low") return a.pricePerPerson - b.pricePerPerson
+    if (sort === "price-high") return b.pricePerPerson - a.pricePerPerson
+    if (sort === "bookings-high") {
+      return b.bookingCount - a.bookingCount || a.name.localeCompare(b.name)
+    }
+    const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : 0
+    const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0
+    return bTime - aTime
+  })
+
+  const total = filtered.length
+  const totalPages = Math.max(1, Math.ceil(total / pagination.limit))
+  const page = Math.min(pagination.page, totalPages)
+  const start = (page - 1) * pagination.limit
+
+  return res.json({
+    stats: {
+      total: allPackages.length,
+      visible: visibleCount,
+      hidden: hiddenCount,
+      adminHidden: adminHiddenCount,
+      managerHidden: managerHiddenCount,
+      averagePriceBdt:
+        allPackages.length > 0 ? Math.round(priceSum / allPackages.length) : 0,
+    },
+    categories: [...categorySet].sort((a, b) => a.localeCompare(b)),
+    packages: filtered.slice(start, start + pagination.limit),
+    pagination: {
+      page,
+      limit: pagination.limit,
+      total,
+      totalPages,
+    },
+  })
+})
+
+// PATCH /api/admin/packages/:id/visibility
+router.patch("/packages/:id/visibility", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const hidden = req.body?.hidden
+  if (typeof hidden !== "boolean") {
+    return res.status(400).json({ error: "hidden must be a boolean" })
+  }
+
+  const reason =
+    typeof req.body?.reason === "string" ? req.body.reason.trim() : ""
+  if (reason.length > 300) {
+    return res
+      .status(400)
+      .json({ error: "Reason must be 300 characters or fewer" })
+  }
+
+  const packageId = new ObjectId(req.params.id)
+  const existing = await packageCollection.findOne(
+    { _id: packageId },
+    { projection: { name: 1, managerId: 1 } }
+  )
+  if (!existing) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  const now = new Date()
+  const update = hidden
+    ? {
+        $set: {
+          adminHidden: true,
+          adminHiddenAt: now,
+          adminHiddenBy: req.authenticatedUserId,
+          adminHiddenReason: reason,
+        },
+      }
+    : {
+        $unset: {
+          adminHidden: "",
+          adminHiddenAt: "",
+          adminHiddenBy: "",
+          adminHiddenReason: "",
+        },
+      }
+
+  await packageCollection.updateOne({ _id: packageId }, update)
+
+  const suspendedIds = await getSuspendedManagerIds(now)
+  const pkgManagerId =
+    typeof existing.managerId === "string"
+      ? existing.managerId
+      : existing.managerId instanceof ObjectId
+        ? existing.managerId.toString()
+        : null
+  const managerSuspended = Boolean(
+    pkgManagerId && suspendedIds.includes(pkgManagerId)
+  )
+
+  return res.json({
+    id: packageId.toString(),
+    name: existing.name ?? "Package",
+    adminHidden: hidden,
+    adminHiddenReason: hidden ? reason : "",
+    managerSuspended,
+    isHidden: hidden || managerSuspended,
+  })
+})
+
+// DELETE /api/admin/packages/:id
+router.delete("/packages/:id", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const packageId = req.params.id
+  const result = await packageCollection.deleteOne({
+    _id: new ObjectId(packageId),
+  })
+
+  if (!result.deletedCount) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  await savedCollection.updateMany(
+    { packageIds: packageId },
+    { $pull: { packageIds: packageId } }
+  )
+
+  return res.json({ deleted: true, id: packageId })
+})
+
+// ---------------------------------------------------------------------------
+// GET /api/admin/categories
+// ---------------------------------------------------------------------------
 
 export default router
