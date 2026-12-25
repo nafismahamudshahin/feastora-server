@@ -855,5 +855,179 @@ router.delete("/categories/:id", verifyAdminToken, async (req, res) => {
 // ---------------------------------------------------------------------------
 // GET /api/admin/bookings
 // ---------------------------------------------------------------------------
+router.get("/bookings", verifyAdminToken, async (req, res) => {
+  const keys = ["search", "status", "paymentStatus", "sort", "page", "limit"]
+  if (hasDuplicateParams(req.query, keys)) {
+    return res.status(400).json({ error: "Query parameters must be provided once" })
+  }
+
+  const parsedSearch = buildSearchTerms(req.query.search)
+  if (parsedSearch.error) {
+    return res.status(400).json({ error: parsedSearch.error })
+  }
+  const pagination = parsePagination(req.query)
+  if (pagination.error) {
+    return res.status(400).json({ error: pagination.error })
+  }
+
+  const status = (req.query.status ?? "all").trim().toLowerCase()
+  const paymentStatus = (req.query.paymentStatus ?? "all").trim().toLowerCase()
+  const sort = (req.query.sort ?? "recent").trim().toLowerCase()
+
+  const validStatuses = new Set([
+    "all",
+    "requested",
+    "confirmed",
+    "preparing",
+    "in_progress",
+    "completed",
+    "cancelled",
+  ])
+  const validPaymentStatuses = new Set([
+    "all",
+    "paid",
+    "due",
+    "manual_pending",
+    "checkout_pending",
+    "not_due",
+  ])
+  if (!validStatuses.has(status)) {
+    return res.status(400).json({ error: "Invalid status filter" })
+  }
+  if (!validPaymentStatuses.has(paymentStatus)) {
+    return res.status(400).json({ error: "Invalid payment status filter" })
+  }
+  if (!["recent", "event-soon", "amount-high"].includes(sort)) {
+    return res.status(400).json({ error: "Invalid sort option" })
+  }
+
+  const queryConditions = []
+  if (status !== "all") queryConditions.push({ status })
+  if (paymentStatus !== "all") {
+    queryConditions.push({ "payment.status": paymentStatus })
+  }
+  for (const term of parsedSearch.terms) {
+    const pattern = escapeRegex(term)
+    const orClauses = [
+      { "customer.name": { $regex: pattern, $options: "i" } },
+      { "customer.email": { $regex: pattern, $options: "i" } },
+      { "package.name": { $regex: pattern, $options: "i" } },
+      { "package.category": { $regex: pattern, $options: "i" } },
+      { eventLocation: { $regex: pattern, $options: "i" } },
+    ]
+    if (ObjectId.isValid(term)) {
+      orClauses.push({ _id: new ObjectId(term) })
+    }
+    queryConditions.push({ $or: orClauses })
+  }
+
+  const filter = queryConditions.length ? { $and: queryConditions } : {}
+  const sortMap = {
+    recent: { createdAt: -1, updatedAt: -1 },
+    "event-soon": { eventDate: 1 },
+    "amount-high": { totalAmountInPaisa: -1, updatedAt: -1 },
+  }
+
+  const [statsFacet, total, documents] = await Promise.all([
+    bookingCollection
+      .aggregate([
+        {
+          $group: {
+            _id: null,
+            total: { $sum: 1 },
+            active: {
+              $sum: {
+                $cond: [
+                  {
+                    $in: [
+                      "$status",
+                      ["requested", "confirmed", "preparing", "in_progress"],
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+            completed: {
+              $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] },
+            },
+            cancelled: {
+              $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] },
+            },
+          },
+        },
+      ])
+      .toArray(),
+    bookingCollection.countDocuments(filter),
+    bookingCollection
+      .find(filter)
+      .sort(sortMap[sort])
+      .skip((pagination.page - 1) * pagination.limit)
+      .limit(pagination.limit)
+      .toArray(),
+  ])
+
+  const stats = statsFacet[0] ?? {
+    total: 0,
+    active: 0,
+    completed: 0,
+    cancelled: 0,
+  }
+  const totalPages = Math.max(1, Math.ceil(total / pagination.limit))
+
+  const bookings = documents.map((booking) => ({
+    id: booking._id.toString(),
+    reference: `BKG-${booking._id.toString().slice(-6).toUpperCase()}`,
+    customer: {
+      name: booking.customer?.name ?? "Customer",
+      email: booking.customer?.email ?? "",
+      phoneNumber: booking.customer?.phoneNumber ?? "",
+    },
+    package: {
+      name: booking.package?.name ?? "Catering package",
+      category: booking.package?.category ?? "",
+      imageUrl: booking.package?.imageUrl ?? null,
+    },
+    eventDate: toIsoString(booking.eventDate),
+    eventLocation: booking.eventLocation ?? "",
+    guestCount: Number(booking.guestCount) || 0,
+    notes: typeof booking.notes === "string" ? booking.notes : "",
+    totalAmountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
+    status: booking.status ?? "requested",
+    paymentStatus: booking.payment?.status ?? "not_due",
+    paymentMethod: booking.payment?.method ?? null,
+    providerReference: booking.payment?.providerReference ?? null,
+    statusHistory: Array.isArray(booking.statusHistory)
+      ? booking.statusHistory.map((entry) => ({
+          status: entry.status ?? "requested",
+          at: toIsoString(entry.at),
+          note: typeof entry.note === "string" ? entry.note : "",
+        }))
+      : [],
+    createdAt: toIsoString(booking.createdAt),
+    updatedAt: toIsoString(booking.updatedAt),
+  }))
+
+  return res.json({
+    stats: {
+      total: stats.total,
+      active: stats.active,
+      completed: stats.completed,
+      cancelled: stats.cancelled,
+    },
+    bookings,
+    pagination: {
+      page: Math.min(pagination.page, totalPages),
+      limit: pagination.limit,
+      total,
+      totalPages,
+    },
+  })
+})
+
+// ---------------------------------------------------------------------------
+// GET /api/admin/transactions
+// ---------------------------------------------------------------------------
 
 export default router
