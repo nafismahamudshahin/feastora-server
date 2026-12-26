@@ -92,74 +92,11 @@ router.patch("/bookings/:id/status", verifyManagerToken, async (req, res) => {
   return res.json({ booking: serializeBooking(updatedBooking) })
 })
 
-router.patch("/bookings/:id/payment", verifyManagerToken, async (req, res) => {
-  if (!ObjectId.isValid(req.params.id)) {
-    return res.status(400).json({ error: "Invalid booking ID" })
-  }
-
-  const bookingId = new ObjectId(req.params.id)
-  const booking = await bookingCollection.findOne({
-    _id: bookingId,
-    managerId: req.managerId,
+router.patch("/bookings/:id/payment", verifyManagerToken, async (_req, res) => {
+  return res.status(403).json({
+    error:
+      "Managers cannot mark bookings as paid manually. Payment status is updated only after verified Stripe or SSLCommerz payment.",
   })
-
-  if (!booking) {
-    return res.status(404).json({ error: "Booking not found" })
-  }
-
-  if (
-    booking.status !== "completed" ||
-    booking.payment.method !== "manual" ||
-    booking.payment.status !== "manual_pending"
-  ) {
-    return res.status(409).json({ error: "No manual payment is awaiting review" })
-  }
-
-  const action = req.body?.action
-  if (action !== "confirm" && action !== "reject") {
-    return res.status(400).json({ error: "Choose confirm or reject" })
-  }
-
-  const now = new Date()
-  const update =
-    action === "confirm"
-      ? {
-          $set: {
-            "payment.status": "paid",
-            "payment.confirmedAt": now,
-            "payment.confirmedBy": req.managerId,
-            updatedAt: now,
-          },
-          $unset: { "payment.requestedAt": "" },
-        }
-      : {
-          $set: {
-            "payment.status": "due",
-            "payment.method": null,
-            updatedAt: now,
-          },
-          $unset: { "payment.requestedAt": "" },
-        }
-
-  const result = await bookingCollection.updateOne(
-    {
-      _id: bookingId,
-      managerId: req.managerId,
-      status: "completed",
-      "payment.status": "manual_pending",
-      "payment.method": "manual",
-    },
-    update
-  )
-  if (!result.matchedCount) {
-    return res.status(409).json({ error: "Payment status changed; reload and retry" })
-  }
-
-  const updatedBooking = await bookingCollection.findOne({
-    _id: bookingId,
-    managerId: req.managerId,
-  })
-  return res.json({ booking: serializeBooking(updatedBooking) })
 })
 
 function serializeBooking(booking) {
