@@ -7,6 +7,43 @@ import { getManagerSuspensionStatus } from "../../services/manager-suspension.js
 
 const router = express.Router()
 const packageCollection = mongoDatabase.collection("cateringPackages")
+const bookingCollection = mongoDatabase.collection("bookings")
+const savedCollection = mongoDatabase.collection("savedPackages")
+const categoryCollection = mongoDatabase.collection("packageCategories")
+
+const DEFAULT_CATEGORIES = [
+  "Wedding Catering",
+  "Corporate Catering",
+  "Birthday Catering",
+  "Outdoor Catering",
+  "Family Gathering",
+  "Other",
+]
+
+router.get("/categories", verifyManagerToken, async (_req, res) => {
+  const [customCats, packageCats] = await Promise.all([
+    categoryCollection.find({}, { projection: { name: 1 } }).toArray(),
+    packageCollection.distinct("category"),
+  ])
+
+  const seen = new Set()
+  const categories = []
+  for (const raw of [
+    ...DEFAULT_CATEGORIES,
+    ...customCats.map((item) => item.name),
+    ...packageCats,
+  ]) {
+    if (typeof raw !== "string") continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    categories.push(trimmed)
+  }
+
+  return res.json({ categories })
+})
 
 function formatSuspendedMessage(suspension) {
   if (suspension.type === "lifetime") {
@@ -125,7 +162,13 @@ router.patch("/packages/:id", verifyManagerToken, async (req, res) => {
   const updatedAt = new Date()
   const update = {
     $set: { ...packageData, updatedAt },
-    ...(!packageData.imageUrl ? { $unset: { imageUrl: "" } } : {}),
+    $unset: {
+      ...(!packageData.imageUrl ? { imageUrl: "" } : {}),
+      ...(!packageData.imageUrls ? { imageUrls: "" } : {}),
+    },
+  }
+  if (!Object.keys(update.$unset).length) {
+    delete update.$unset
   }
   const result = await packageCollection.updateOne(filter, update)
   if (!result.matchedCount) {
@@ -144,6 +187,41 @@ router.patch("/packages/:id", verifyManagerToken, async (req, res) => {
   })
 })
 
+router.delete("/packages/:id", verifyManagerToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const packageId = req.params.id
+  const filter = {
+    _id: new ObjectId(packageId),
+    managerId: req.managerId,
+  }
+  const existingPackage = await packageCollection.findOne(filter, {
+    projection: { _id: 1, name: 1 },
+  })
+  if (!existingPackage) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  const linkedBookingsCount = await bookingCollection.countDocuments({
+    packageId,
+  })
+  if (linkedBookingsCount > 0) {
+    return res.status(409).json({
+      error: `Cannot delete "${existingPackage.name}" because ${linkedBookingsCount} existing ${linkedBookingsCount === 1 ? "booking references" : "bookings reference"} it. Contact an admin to hide it instead.`,
+    })
+  }
+
+  await packageCollection.deleteOne(filter)
+  await savedCollection.updateMany(
+    { packageIds: packageId },
+    { $pull: { packageIds: packageId } }
+  )
+
+  return res.json({ deleted: true, id: packageId })
+})
+
 function normalizePackageData(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return null
@@ -159,14 +237,29 @@ function normalizePackageData(body) {
   const validMenuItems =
     Array.isArray(menuItems) &&
     menuItems.length > 0 &&
-    menuItems.every(
-      (item) =>
-        item &&
-        typeof item.name === "string" &&
-        item.name.trim() &&
-        typeof item.category === "string" &&
-        item.category.trim(),
-    )
+    menuItems.every((item) => {
+      if (
+        !item ||
+        typeof item.name !== "string" ||
+        !item.name.trim() ||
+        typeof item.category !== "string" ||
+        !item.category.trim()
+      ) {
+        return false
+      }
+      if (item.imageUrl !== undefined && item.imageUrl !== null && item.imageUrl !== "") {
+        return typeof item.imageUrl === "string" && isHttpUrl(item.imageUrl.trim())
+      }
+      return true
+    })
+
+  const rawImageUrls = Array.isArray(body.imageUrls) ? body.imageUrls : null
+  const validImageUrls =
+    rawImageUrls === null ||
+    (rawImageUrls.length <= 8 &&
+      rawImageUrls.every(
+        (url) => typeof url === "string" && isHttpUrl(url.trim())
+      ))
 
   if (
     typeof name !== "string" ||
@@ -181,10 +274,15 @@ function normalizePackageData(body) {
     !Number.isInteger(minimumGuests) ||
     minimumGuests < 1 ||
     !validMenuItems ||
+    !validImageUrls ||
     (hasImageUrl && (!imageUrl || !isHttpUrl(imageUrl)))
   ) {
     return null
   }
+
+  const normalizedImageUrls = rawImageUrls
+    ? [...new Set(rawImageUrls.map((url) => url.trim()).filter(Boolean))]
+    : []
 
   return {
     name: name.trim(),
@@ -193,12 +291,18 @@ function normalizePackageData(body) {
     pricePerPerson,
     minimumGuests,
     ...(imageUrl ? { imageUrl } : {}),
-    menuItems: menuItems.map((item) => ({
-      name: item.name.trim(),
-      category: item.category.trim(),
-      description:
-        typeof item.description === "string" ? item.description.trim() : "",
-    })),
+    ...(normalizedImageUrls.length ? { imageUrls: normalizedImageUrls } : {}),
+    menuItems: menuItems.map((item) => {
+      const itemImage =
+        typeof item.imageUrl === "string" ? item.imageUrl.trim() : ""
+      return {
+        name: item.name.trim(),
+        category: item.category.trim(),
+        description:
+          typeof item.description === "string" ? item.description.trim() : "",
+        ...(itemImage ? { imageUrl: itemImage } : {}),
+      }
+    }),
   }
 }
 
