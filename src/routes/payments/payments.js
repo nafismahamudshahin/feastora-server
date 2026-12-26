@@ -84,7 +84,12 @@ router.post("/stripe", express.raw({ type: "application/json" }), async (req, re
       typeof customerId === "string" &&
       typeof paymentAttemptId === "string"
     ) {
-      await releaseCheckoutAttempt(bookingId, customerId, paymentAttemptId)
+      await markCheckoutFailed(
+        bookingId,
+        customerId,
+        paymentAttemptId,
+        "Stripe checkout session expired"
+      )
     }
   }
 
@@ -126,7 +131,7 @@ router.post(
   "/sslcommerz/fail",
   express.urlencoded({ extended: false }),
   async (req, res) => {
-    await releaseSslCommerzAttempt(req.body?.tran_id)
+    await markSslCommerzFailed(req.body?.tran_id)
     return res.redirect(
       303,
       `${getSslCommerzClientOrigin()}/dashboard/customer/bookings?payment=failed`
@@ -214,6 +219,59 @@ async function completeSslCommerzPayment(payload) {
   return { success: true, bookingId: booking._id.toString() }
 }
 
+async function markSslCommerzFailed(transactionId) {
+  if (typeof transactionId !== "string" || transactionId.length > 200) return
+
+  await bookingCollection.updateOne(
+    {
+      "payment.status": "checkout_pending",
+      "payment.method": "sslcommerz",
+      "payment.transactionId": transactionId,
+    },
+    {
+      $set: {
+        "payment.status": "failed",
+        "payment.failedAt": new Date(),
+        "payment.lastFailureReason": "SSLCommerz payment failed",
+        "payment.checkoutUrl": null,
+        updatedAt: new Date(),
+      },
+      $unset: {
+        "payment.attemptId": "",
+        "payment.startedAt": "",
+      },
+    }
+  )
+}
+
+async function markCheckoutFailed(bookingId, customerId, attemptId, reason) {
+  if (!ObjectId.isValid(bookingId)) return
+
+  await bookingCollection.updateOne(
+    {
+      _id: new ObjectId(bookingId),
+      customerId,
+      "payment.status": "checkout_pending",
+      "payment.method": "stripe",
+      "payment.attemptId": attemptId,
+    },
+    {
+      $set: {
+        "payment.status": "failed",
+        "payment.failedAt": new Date(),
+        "payment.lastFailureReason": reason,
+        "payment.checkoutUrl": null,
+        updatedAt: new Date(),
+      },
+      $unset: {
+        "payment.attemptId": "",
+        "payment.checkoutSessionId": "",
+        "payment.startedAt": "",
+      },
+    }
+  )
+}
+
 async function releaseSslCommerzAttempt(transactionId) {
   if (typeof transactionId !== "string" || transactionId.length > 200) return
 
@@ -233,33 +291,6 @@ async function releaseSslCommerzAttempt(transactionId) {
       $unset: {
         "payment.attemptId": "",
         "payment.transactionId": "",
-        "payment.startedAt": "",
-      },
-    }
-  )
-}
-
-async function releaseCheckoutAttempt(bookingId, customerId, attemptId) {
-  if (!ObjectId.isValid(bookingId)) return
-
-  await bookingCollection.updateOne(
-    {
-      _id: new ObjectId(bookingId),
-      customerId,
-      "payment.status": "checkout_pending",
-      "payment.method": "stripe",
-      "payment.attemptId": attemptId,
-    },
-    {
-      $set: {
-        "payment.status": "due",
-        "payment.method": null,
-        "payment.checkoutUrl": null,
-        updatedAt: new Date(),
-      },
-      $unset: {
-        "payment.attemptId": "",
-        "payment.checkoutSessionId": "",
         "payment.startedAt": "",
       },
     }

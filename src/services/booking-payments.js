@@ -1,8 +1,11 @@
 import Stripe from "stripe"
 
-const clientOrigin = new URL(
-  process.env.CLIENT_URL ?? "http://localhost:3000"
-).origin
+const rawClientUrl = (
+  process.env.CLIENT_URL ||
+  process.env.BETTER_AUTH_URL ||
+  "http://localhost:3000"
+).trim()
+const clientOrigin = new URL(rawClientUrl).origin
 
 function getSslCommerzConfig() {
   const storeId = process.env.SSLCOMMERZ_STORE_ID
@@ -171,6 +174,7 @@ export async function createSslCommerzCheckout(
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: form,
+    signal: AbortSignal.timeout(15000),
   })
 
   let result
@@ -234,7 +238,10 @@ export async function validateSslCommerzPayment({
   validationUrl.searchParams.set("store_passwd", config.storePassword)
   validationUrl.searchParams.set("format", "json")
 
-  const response = await fetch(validationUrl, { cache: "no-store" })
+  const response = await fetch(validationUrl, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(15000),
+  })
   if (!response.ok) {
     throw new Error("SSLCommerz payment validation failed")
   }
