@@ -111,11 +111,24 @@ router.post("/bookings", verifyCustomerToken, async (req, res) => {
     package: {
       name: selectedPackage.name,
       category: selectedPackage.category,
+      ...(selectedPackage.description
+        ? { description: selectedPackage.description }
+        : {}),
       ...(selectedPackage.imageUrl
         ? { imageUrl: selectedPackage.imageUrl }
         : {}),
       pricePerPerson: selectedPackage.pricePerPerson,
       minimumGuests: selectedPackage.minimumGuests,
+      ...(Array.isArray(selectedPackage.menuItems)
+        ? {
+            menuItems: selectedPackage.menuItems.map((item) => ({
+              name: item.name,
+              category: item.category,
+              description: item.description ?? "",
+              ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
+            })),
+          }
+        : {}),
     },
     eventDate: parsedEventDate,
     eventLocation: eventLocation.trim(),
@@ -153,6 +166,149 @@ router.get("/bookings", verifyCustomerToken, async (req, res) => {
     .toArray()
 
   return res.json({ bookings: bookings.map(serializeBooking) })
+})
+
+router.get("/bookings/:id", verifyCustomerToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid booking ID" })
+  }
+
+  const booking = await bookingCollection.findOne({
+    _id: new ObjectId(req.params.id),
+    customerId: req.customerId,
+  })
+
+  if (!booking) {
+    return res.status(404).json({ error: "Booking not found" })
+  }
+
+  const serialized = serializeBooking(booking)
+
+  // Backfill menuItems/description from live package if legacy booking lacks snapshot.
+  if (
+    (!Array.isArray(serialized.package?.menuItems) ||
+      !serialized.package.menuItems.length) &&
+    ObjectId.isValid(booking.packageId)
+  ) {
+    const livePackage = await packageCollection.findOne(
+      { _id: new ObjectId(booking.packageId) },
+      { projection: { menuItems: 1, description: 1, imageUrl: 1 } }
+    )
+    if (livePackage) {
+      serialized.package = {
+        ...serialized.package,
+        ...(livePackage.description && !serialized.package.description
+          ? { description: livePackage.description }
+          : {}),
+        ...(livePackage.imageUrl && !serialized.package.imageUrl
+          ? { imageUrl: livePackage.imageUrl }
+          : {}),
+        ...(Array.isArray(livePackage.menuItems)
+          ? { menuItems: livePackage.menuItems }
+          : {}),
+      }
+    }
+  }
+
+  if (booking.managerId) {
+    const managerDoc = await findUserById(booking.managerId.toString())
+    if (managerDoc) {
+      const displayName =
+        typeof managerDoc.businessName === "string" &&
+        managerDoc.businessName.trim()
+          ? managerDoc.businessName.trim()
+          : typeof managerDoc.name === "string" && managerDoc.name.trim()
+            ? managerDoc.name.trim()
+            : "Catering partner"
+      serialized.manager = {
+        name: displayName,
+        image:
+          typeof managerDoc.image === "string" && managerDoc.image.trim()
+            ? managerDoc.image.trim()
+            : null,
+        location:
+          typeof managerDoc.businessAddress === "string" &&
+          managerDoc.businessAddress.trim()
+            ? managerDoc.businessAddress.trim()
+            : typeof managerDoc.location === "string" &&
+                managerDoc.location.trim()
+              ? managerDoc.location.trim()
+              : null,
+        phoneNumber:
+          typeof managerDoc.phoneNumber === "string" &&
+          managerDoc.phoneNumber.trim()
+            ? managerDoc.phoneNumber.trim()
+            : null,
+      }
+    }
+  }
+
+  return res.json({ booking: serialized })
+})
+
+router.patch("/bookings/:id/cancel", verifyCustomerToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid booking ID" })
+  }
+
+  const reason =
+    typeof req.body?.reason === "string" ? req.body.reason.trim() : ""
+  if (reason.length > 300) {
+    return res
+      .status(400)
+      .json({ error: "Cancellation reason must be 300 characters or fewer" })
+  }
+
+  const bookingId = new ObjectId(req.params.id)
+  const existing = await bookingCollection.findOne({
+    _id: bookingId,
+    customerId: req.customerId,
+  })
+
+  if (!existing) {
+    return res.status(404).json({ error: "Booking not found" })
+  }
+
+  if (existing.status !== "requested") {
+    return res.status(409).json({
+      error: "Only pending booking requests can be cancelled",
+    })
+  }
+
+  const now = new Date()
+  const result = await bookingCollection.updateOne(
+    {
+      _id: bookingId,
+      customerId: req.customerId,
+      status: "requested",
+    },
+    {
+      $set: {
+        status: "cancelled",
+        updatedAt: now,
+      },
+      $push: {
+        statusHistory: {
+          status: "cancelled",
+          at: now,
+          by: req.customerId,
+          note: reason || "Cancelled by customer",
+        },
+      },
+    }
+  )
+
+  if (!result.matchedCount) {
+    return res
+      .status(409)
+      .json({ error: "Booking status changed; please refresh and try again" })
+  }
+
+  const updated = await bookingCollection.findOne({
+    _id: bookingId,
+    customerId: req.customerId,
+  })
+  return res.json({ booking: serializeBooking(updated) })
 })
 
 router.get("/reviews/eligibility", verifyCustomerToken, async (req, res) => {
@@ -443,122 +599,14 @@ router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
   }
 
   const method = req.body?.method
-  if (!["stripe", "sslcommerz", "manual"].includes(method)) {
-    return res.status(400).json({ error: "Choose a supported payment method" })
-  }
-
   if (method === "manual") {
-    if (booking.payment.status === "manual_pending") {
-      return res.json({ booking: serializeBooking(booking) })
-    }
-
-    if (booking.payment.status !== "due") {
-      return res.status(409).json({
-        error: "Finish or cancel the current payment attempt before switching",
-      })
-    }
-
-    const rawDetails = req.body?.manualDetails
-    let manualDetails = null
-
-    if (rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)) {
-      const allowedChannels = new Set(["bkash", "nagad", "rocket", "bank", "cash"])
-      const channel =
-        typeof rawDetails.channel === "string"
-          ? rawDetails.channel.trim().toLowerCase()
-          : ""
-      const senderName =
-        typeof rawDetails.senderName === "string"
-          ? rawDetails.senderName.trim()
-          : ""
-      const senderNumber =
-        typeof rawDetails.senderNumber === "string"
-          ? rawDetails.senderNumber.trim()
-          : ""
-      const transactionId =
-        typeof rawDetails.transactionId === "string"
-          ? rawDetails.transactionId.trim()
-          : ""
-      const paidDate =
-        typeof rawDetails.paidDate === "string" && rawDetails.paidDate.trim()
-          ? rawDetails.paidDate.trim()
-          : ""
-      const note =
-        typeof rawDetails.note === "string" ? rawDetails.note.trim() : ""
-
-      if (!allowedChannels.has(channel)) {
-        return res.status(400).json({
-          error: "Choose a valid manual payment channel",
-        })
-      }
-      if (!senderName || senderName.length > 100) {
-        return res.status(400).json({
-          error: "Enter the sender name (100 characters or fewer)",
-        })
-      }
-      if (channel !== "cash" && (!senderNumber || senderNumber.length > 60)) {
-        return res.status(400).json({
-          error: "Enter the sender phone or bank account number",
-        })
-      }
-      if (channel !== "cash" && (!transactionId || transactionId.length > 100)) {
-        return res.status(400).json({
-          error: "Enter the transaction ID for this payment",
-        })
-      }
-      if (senderNumber.length > 60 || transactionId.length > 100 || note.length > 400) {
-        return res.status(400).json({
-          error: "One or more manual payment fields are too long",
-        })
-      }
-
-      manualDetails = {
-        channel,
-        senderName,
-        ...(senderNumber ? { senderNumber } : {}),
-        ...(transactionId ? { transactionId } : {}),
-        ...(paidDate ? { paidDate } : {}),
-        ...(note ? { note } : {}),
-      }
-    } else {
-      return res.status(400).json({
-        error: "Provide your manual payment information before submitting",
-      })
-    }
-
-    const now = new Date()
-    const manualRequest = await bookingCollection.updateOne(
-      {
-        _id: bookingId,
-        customerId: req.customerId,
-        status: "completed",
-        "payment.status": "due",
-      },
-      {
-        $set: {
-          "payment.status": "manual_pending",
-          "payment.method": "manual",
-          "payment.requestedAt": now,
-          "payment.manualDetails": manualDetails,
-          ...(manualDetails.transactionId
-            ? { "payment.providerReference": manualDetails.transactionId }
-            : {}),
-          updatedAt: now,
-        },
-      }
-    )
-    if (!manualRequest.matchedCount) {
-      return res.status(409).json({
-        error: "A payment attempt is already in progress",
-      })
-    }
-
-    const updatedBooking = await bookingCollection.findOne({
-      _id: bookingId,
-      customerId: req.customerId,
+    return res.status(400).json({
+      error:
+        "Manual payments are disabled. Complete payment securely via Stripe or SSLCommerz.",
     })
-
-    return res.json({ booking: serializeBooking(updatedBooking) })
+  }
+  if (!["stripe", "sslcommerz"].includes(method)) {
+    return res.status(400).json({ error: "Choose Stripe or SSLCommerz to pay" })
   }
 
   if (
@@ -569,7 +617,11 @@ router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
     return res.json({ checkoutUrl: booking.payment.checkoutUrl })
   }
 
-  if (booking.payment.status !== "due") {
+  if (
+    booking.payment.status !== "due" &&
+    booking.payment.status !== "manual_pending" &&
+    booking.payment.status !== "failed"
+  ) {
     return res.status(409).json({
       error: "Finish or cancel the current payment attempt before switching",
     })
@@ -594,7 +646,7 @@ router.post("/bookings/:id/payment", verifyCustomerToken, async (req, res) => {
       _id: bookingId,
       customerId: req.customerId,
       status: "completed",
-      "payment.status": "due",
+      "payment.status": { $in: ["due", "manual_pending", "failed"] },
     },
     { $set: paymentUpdate }
   )
@@ -662,6 +714,8 @@ async function findUserById(userId) {
         phoneNumber: 1,
         location: 1,
         bio: 1,
+        businessName: 1,
+        businessAddress: 1,
       },
     }
   )
