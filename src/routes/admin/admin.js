@@ -78,6 +78,107 @@ function buildSearchTerms(raw) {
   return { search: trimmed, terms: trimmed.split(/\s+/).filter(Boolean) }
 }
 
+function isHttpUrl(value) {
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+function normalizeAdminPackageData(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null
+
+  const { name, category, description, pricePerPerson, minimumGuests } = body
+  const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() : ""
+  const hasImageUrl =
+    body.imageUrl !== undefined && body.imageUrl !== null && body.imageUrl !== ""
+  const menuItems = body.menuItems
+  const validMenuItems =
+    Array.isArray(menuItems) &&
+    menuItems.length > 0 &&
+    menuItems.every((item) => {
+      if (
+        !item ||
+        typeof item.name !== "string" ||
+        !item.name.trim() ||
+        typeof item.category !== "string" ||
+        !item.category.trim()
+      ) {
+        return false
+      }
+      if (
+        item.imageUrl !== undefined &&
+        item.imageUrl !== null &&
+        item.imageUrl !== ""
+      ) {
+        return typeof item.imageUrl === "string" && isHttpUrl(item.imageUrl.trim())
+      }
+      return true
+    })
+
+  const rawImageUrls = Array.isArray(body.imageUrls) ? body.imageUrls : null
+  const validImageUrls =
+    rawImageUrls === null ||
+    (rawImageUrls.length <= 8 &&
+      rawImageUrls.every(
+        (url) => typeof url === "string" && isHttpUrl(url.trim())
+      ))
+
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof category !== "string" ||
+    !category.trim() ||
+    typeof description !== "string" ||
+    !description.trim() ||
+    typeof pricePerPerson !== "number" ||
+    !Number.isFinite(pricePerPerson) ||
+    pricePerPerson <= 0 ||
+    !Number.isInteger(minimumGuests) ||
+    minimumGuests < 1 ||
+    !validMenuItems ||
+    !validImageUrls ||
+    (hasImageUrl && (!imageUrl || !isHttpUrl(imageUrl)))
+  ) {
+    return null
+  }
+
+  const normalizedImageUrls = rawImageUrls
+    ? [...new Set(rawImageUrls.map((url) => url.trim()).filter(Boolean))]
+    : []
+
+  return {
+    name: name.trim(),
+    category: category.trim(),
+    description: description.trim(),
+    pricePerPerson,
+    minimumGuests,
+    ...(imageUrl ? { imageUrl } : {}),
+    ...(normalizedImageUrls.length ? { imageUrls: normalizedImageUrls } : {}),
+    menuItems: menuItems.map((item) => {
+      const itemImage =
+        typeof item.imageUrl === "string" ? item.imageUrl.trim() : ""
+      return {
+        name: item.name.trim(),
+        category: item.category.trim(),
+        description:
+          typeof item.description === "string" ? item.description.trim() : "",
+        ...(itemImage ? { imageUrl: itemImage } : {}),
+      }
+    }),
+  }
+}
+
+function buildUserLookupFilter(rawId) {
+  const alternatives = [{ _id: rawId }, { id: rawId }]
+  if (ObjectId.isValid(rawId)) {
+    alternatives.unshift({ _id: new ObjectId(rawId) })
+  }
+  return { $or: alternatives }
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/admin/customers
 // ---------------------------------------------------------------------------
@@ -281,6 +382,115 @@ router.get("/customers", verifyAdminToken, async (req, res) => {
   })
 })
 
+// GET /api/admin/customers/:id
+router.get("/customers/:id", verifyAdminToken, async (req, res) => {
+  const userId = typeof req.params.id === "string" ? req.params.id.trim() : ""
+  if (!userId || userId.length > 128) {
+    return res.status(400).json({ error: "Invalid customer ID" })
+  }
+
+  const user = await userCollection.findOne(buildUserLookupFilter(userId), {
+    projection: {
+      id: 1,
+      name: 1,
+      email: 1,
+      role: 1,
+      image: 1,
+      phoneNumber: 1,
+      location: 1,
+      bio: 1,
+      createdAt: 1,
+    },
+  })
+  if (!user) {
+    return res.status(404).json({ error: "Customer not found" })
+  }
+
+  const idKeys = getIdKeys(user)
+  const bookings = await bookingCollection
+    .find({ customerId: { $in: idKeys } })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .toArray()
+
+  return res.json({
+    customer: {
+      id: idKeys[0],
+      name:
+        typeof user.name === "string" && user.name.trim()
+          ? user.name.trim()
+          : "Customer",
+      email: typeof user.email === "string" ? user.email : "",
+      role: typeof user.role === "string" ? user.role : "customer",
+      image:
+        typeof user.image === "string" && user.image.trim()
+          ? user.image.trim()
+          : null,
+      phoneNumber:
+        typeof user.phoneNumber === "string" ? user.phoneNumber.trim() : "",
+      location: typeof user.location === "string" ? user.location.trim() : "",
+      bio: typeof user.bio === "string" ? user.bio.trim() : "",
+      createdAt: toIsoString(user.createdAt),
+    },
+    bookings: bookings.map((booking) => ({
+      id: booking._id.toString(),
+      reference: `BKG-${booking._id.toString().slice(-6).toUpperCase()}`,
+      packageName: booking.package?.name ?? "Catering package",
+      eventDate: toIsoString(booking.eventDate),
+      guestCount: Number(booking.guestCount) || 0,
+      status: booking.status ?? "requested",
+      paymentStatus: booking.payment?.status ?? "not_due",
+      totalAmountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
+      createdAt: toIsoString(booking.createdAt),
+    })),
+  })
+})
+
+// PATCH /api/admin/customers/:id/role
+router.patch("/customers/:id/role", verifyAdminToken, async (req, res) => {
+  const userId = typeof req.params.id === "string" ? req.params.id.trim() : ""
+  if (!userId || userId.length > 128) {
+    return res.status(400).json({ error: "Invalid user ID" })
+  }
+
+  const nextRole = req.body?.role
+  if (!["customer", "manager", "admin"].includes(nextRole)) {
+    return res
+      .status(400)
+      .json({ error: "Role must be customer, manager, or admin" })
+  }
+
+  const target = await userCollection.findOne(buildUserLookupFilter(userId), {
+    projection: { id: 1, name: 1, email: 1, role: 1 },
+  })
+  if (!target) {
+    return res.status(404).json({ error: "User not found" })
+  }
+
+  const targetKeys = getIdKeys(target)
+  if (
+    targetKeys.includes(req.authenticatedUserId) &&
+    nextRole !== target.role
+  ) {
+    return res
+      .status(400)
+      .json({ error: "You cannot change your own admin role" })
+  }
+
+  await userCollection.updateOne(
+    { _id: target._id },
+    { $set: { role: nextRole, updatedAt: new Date() } }
+  )
+
+  return res.json({
+    id: targetKeys[0],
+    name: target.name ?? "User",
+    email: target.email ?? "",
+    previousRole: target.role ?? "customer",
+    role: nextRole,
+  })
+})
+
 // ---------------------------------------------------------------------------
 // GET /api/admin/packages
 // ---------------------------------------------------------------------------
@@ -480,6 +690,74 @@ router.get("/packages", verifyAdminToken, async (req, res) => {
   })
 })
 
+// GET /api/admin/packages/:id
+router.get("/packages/:id", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const pkg = await packageCollection.findOne(
+    { _id: new ObjectId(req.params.id) },
+    { projection: { demoBatchId: 0 } }
+  )
+  if (!pkg) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  return res.json({
+    package: {
+      id: pkg._id.toString(),
+      name: pkg.name ?? "",
+      category: pkg.category ?? "",
+      description: pkg.description ?? "",
+      imageUrl: typeof pkg.imageUrl === "string" ? pkg.imageUrl : "",
+      imageUrls: Array.isArray(pkg.imageUrls) ? pkg.imageUrls : [],
+      pricePerPerson: Number(pkg.pricePerPerson) || 0,
+      minimumGuests: Number(pkg.minimumGuests) || 1,
+      menuItems: Array.isArray(pkg.menuItems) ? pkg.menuItems : [],
+      adminHidden: pkg.adminHidden === true,
+      managerSuspended: pkg.managerSuspended === true,
+    },
+  })
+})
+
+// PATCH /api/admin/packages/:id
+router.patch("/packages/:id", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid package ID" })
+  }
+
+  const packageData = normalizeAdminPackageData(req.body)
+  if (!packageData) {
+    return res.status(400).json({ error: "Invalid package details" })
+  }
+
+  const packageId = new ObjectId(req.params.id)
+  const existing = await packageCollection.findOne({ _id: packageId })
+  if (!existing) {
+    return res.status(404).json({ error: "Package not found" })
+  }
+
+  const updatedAt = new Date()
+  const unsetFields = {
+    ...(!packageData.imageUrl ? { imageUrl: "" } : {}),
+    ...(!packageData.imageUrls ? { imageUrls: "" } : {}),
+  }
+  const update = {
+    $set: { ...packageData, updatedAt },
+    ...(Object.keys(unsetFields).length ? { $unset: unsetFields } : {}),
+  }
+  await packageCollection.updateOne({ _id: packageId }, update)
+
+  return res.json({
+    package: {
+      id: packageId.toString(),
+      ...packageData,
+      updatedAt: updatedAt.toISOString(),
+    },
+  })
+})
+
 // PATCH /api/admin/packages/:id/visibility
 router.patch("/packages/:id/visibility", verifyAdminToken, async (req, res) => {
   if (!ObjectId.isValid(req.params.id)) {
@@ -645,6 +923,9 @@ router.get("/categories", verifyAdminToken, async (req, res) => {
       name: rawName,
       description:
         typeof customCat.description === "string" ? customCat.description : "",
+      imageUrl:
+        typeof customCat.imageUrl === "string" ? customCat.imageUrl : "",
+      icon: typeof customCat.icon === "string" ? customCat.icon : "",
       isCustom: true,
       createdAt: toIsoString(customCat.createdAt),
       packageCount: 0,
@@ -683,6 +964,8 @@ router.get("/categories", verifyAdminToken, async (req, res) => {
         id: null,
         name: rawName,
         description: "",
+        imageUrl: "",
+        icon: "",
         isCustom: false,
         createdAt: null,
         packageCount: 0,
@@ -713,6 +996,8 @@ router.get("/categories", verifyAdminToken, async (req, res) => {
     id: entry.id,
     name: entry.name,
     description: entry.description,
+    imageUrl: entry.imageUrl,
+    icon: entry.icon,
     isCustom: entry.isCustom,
     createdAt: entry.createdAt,
     packageCount: entry.packageCount,
@@ -768,6 +1053,10 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : ""
   const description =
     typeof req.body?.description === "string" ? req.body.description.trim() : ""
+  const imageUrl =
+    typeof req.body?.imageUrl === "string" ? req.body.imageUrl.trim() : ""
+  const icon = typeof req.body?.icon === "string" ? req.body.icon.trim() : ""
+  const upsertMetadata = req.body?.upsertMetadata === true
 
   if (name.length < 2 || name.length > 60) {
     return res
@@ -778,6 +1067,16 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
     return res
       .status(400)
       .json({ error: "Description must be 240 characters or fewer" })
+  }
+  if (imageUrl && !isHttpUrl(imageUrl)) {
+    return res
+      .status(400)
+      .json({ error: "Image URL must be a valid HTTP or HTTPS link" })
+  }
+  if (icon.length > 32) {
+    return res
+      .status(400)
+      .json({ error: "Icon name must be 32 characters or fewer" })
   }
 
   const slug = name.toLowerCase()
@@ -791,7 +1090,13 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
     ),
   ])
 
-  if (existingCustom || existingPackage) {
+  if (existingCustom) {
+    return res
+      .status(409)
+      .json({ error: `Category "${name}" already exists` })
+  }
+
+  if (existingPackage && !upsertMetadata) {
     return res
       .status(409)
       .json({ error: `Category "${name}" already exists` })
@@ -802,6 +1107,8 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
     name,
     slug,
     description,
+    imageUrl,
+    icon,
     createdBy: req.authenticatedUserId,
     createdAt: now,
     updatedAt: now,
@@ -813,6 +1120,8 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
       id: result.insertedId.toString(),
       name,
       description,
+      imageUrl,
+      icon,
       isCustom: true,
       createdAt: now.toISOString(),
       packageCount: 0,
@@ -823,6 +1132,94 @@ router.post("/categories", verifyAdminToken, async (req, res) => {
       averagePriceBdt: 0,
       bookingCount: 0,
       revenueBdt: 0,
+    },
+  })
+})
+
+// PATCH /api/admin/categories/:id
+router.patch("/categories/:id", verifyAdminToken, async (req, res) => {
+  if (!ObjectId.isValid(req.params.id)) {
+    return res.status(400).json({ error: "Invalid category ID" })
+  }
+
+  const categoryId = new ObjectId(req.params.id)
+  const existing = await categoryCollection.findOne({ _id: categoryId })
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found" })
+  }
+
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : ""
+  const description =
+    typeof req.body?.description === "string" ? req.body.description.trim() : ""
+  const imageUrl =
+    typeof req.body?.imageUrl === "string" ? req.body.imageUrl.trim() : ""
+  const icon = typeof req.body?.icon === "string" ? req.body.icon.trim() : ""
+
+  if (name.length < 2 || name.length > 60) {
+    return res
+      .status(400)
+      .json({ error: "Category name must be between 2 and 60 characters" })
+  }
+  if (description.length > 240) {
+    return res
+      .status(400)
+      .json({ error: "Description must be 240 characters or fewer" })
+  }
+  if (imageUrl && !isHttpUrl(imageUrl)) {
+    return res
+      .status(400)
+      .json({ error: "Image URL must be a valid HTTP or HTTPS link" })
+  }
+  if (icon.length > 32) {
+    return res
+      .status(400)
+      .json({ error: "Icon name must be 32 characters or fewer" })
+  }
+
+  const nextSlug = name.toLowerCase()
+  if (nextSlug !== existing.slug) {
+    const duplicate = await categoryCollection.findOne({
+      slug: nextSlug,
+      _id: { $ne: categoryId },
+    })
+    if (duplicate) {
+      return res
+        .status(409)
+        .json({ error: `Category "${name}" already exists` })
+    }
+  }
+
+  const updatedAt = new Date()
+  await categoryCollection.updateOne(
+    { _id: categoryId },
+    {
+      $set: {
+        name,
+        slug: nextSlug,
+        description,
+        imageUrl,
+        icon,
+        updatedAt,
+      },
+    }
+  )
+
+  if (existing.name !== name) {
+    await packageCollection.updateMany(
+      { category: { $regex: `^${escapeRegex(existing.name)}$`, $options: "i" } },
+      { $set: { category: name, updatedAt } }
+    )
+  }
+
+  return res.json({
+    category: {
+      id: categoryId.toString(),
+      name,
+      description,
+      imageUrl,
+      icon,
+      isCustom: true,
+      updatedAt: updatedAt.toISOString(),
     },
   })
 })
@@ -856,7 +1253,17 @@ router.delete("/categories/:id", verifyAdminToken, async (req, res) => {
 // GET /api/admin/bookings
 // ---------------------------------------------------------------------------
 router.get("/bookings", verifyAdminToken, async (req, res) => {
-  const keys = ["search", "status", "paymentStatus", "sort", "page", "limit"]
+  const keys = [
+    "search",
+    "status",
+    "paymentStatus",
+    "managerId",
+    "dateFrom",
+    "dateTo",
+    "sort",
+    "page",
+    "limit",
+  ]
   if (hasDuplicateParams(req.query, keys)) {
     return res.status(400).json({ error: "Query parameters must be provided once" })
   }
@@ -872,6 +1279,9 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
 
   const status = (req.query.status ?? "all").trim().toLowerCase()
   const paymentStatus = (req.query.paymentStatus ?? "all").trim().toLowerCase()
+  const managerId = (req.query.managerId ?? "").trim()
+  const dateFrom = (req.query.dateFrom ?? "").trim()
+  const dateTo = (req.query.dateTo ?? "").trim()
   const sort = (req.query.sort ?? "recent").trim().toLowerCase()
 
   const validStatuses = new Set([
@@ -887,6 +1297,8 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
     "all",
     "paid",
     "due",
+    "failed",
+    "refunded",
     "manual_pending",
     "checkout_pending",
     "not_due",
@@ -905,6 +1317,27 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
   if (status !== "all") queryConditions.push({ status })
   if (paymentStatus !== "all") {
     queryConditions.push({ "payment.status": paymentStatus })
+  }
+  if (managerId && managerId !== "all") {
+    queryConditions.push({ managerId })
+  }
+  if (dateFrom || dateTo) {
+    const dateCond = {}
+    if (dateFrom) {
+      const start = new Date(`${dateFrom}T00:00:00.000Z`)
+      if (Number.isNaN(start.getTime())) {
+        return res.status(400).json({ error: "Invalid start date" })
+      }
+      dateCond.$gte = start
+    }
+    if (dateTo) {
+      const end = new Date(`${dateTo}T23:59:59.999Z`)
+      if (Number.isNaN(end.getTime())) {
+        return res.status(400).json({ error: "Invalid end date" })
+      }
+      dateCond.$lte = end
+    }
+    queryConditions.push({ eventDate: dateCond })
   }
   for (const term of parsedSearch.terms) {
     const pattern = escapeRegex(term)
@@ -928,7 +1361,7 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
     "amount-high": { totalAmountInPaisa: -1, updatedAt: -1 },
   }
 
-  const [statsFacet, total, documents] = await Promise.all([
+  const [statsFacet, total, documents, managerDocs] = await Promise.all([
     bookingCollection
       .aggregate([
         {
@@ -966,7 +1399,32 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
       .skip((pagination.page - 1) * pagination.limit)
       .limit(pagination.limit)
       .toArray(),
+    userCollection
+      .find(
+        { role: "manager" },
+        { projection: { id: 1, name: 1, businessName: 1 } }
+      )
+      .toArray(),
   ])
+
+  const managerNameMap = new Map()
+  const managersList = []
+  for (const m of managerDocs) {
+    const idKeys = getIdKeys(m)
+    const displayName =
+      typeof m.businessName === "string" && m.businessName.trim()
+        ? m.businessName.trim()
+        : typeof m.name === "string" && m.name.trim()
+          ? m.name.trim()
+          : "Manager"
+    for (const key of idKeys) {
+      managerNameMap.set(key, displayName)
+    }
+    if (idKeys[0]) {
+      managersList.push({ id: idKeys[0], name: displayName })
+    }
+  }
+  managersList.sort((a, b) => a.name.localeCompare(b.name))
 
   const stats = statsFacet[0] ?? {
     total: 0,
@@ -976,38 +1434,50 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
   }
   const totalPages = Math.max(1, Math.ceil(total / pagination.limit))
 
-  const bookings = documents.map((booking) => ({
-    id: booking._id.toString(),
-    reference: `BKG-${booking._id.toString().slice(-6).toUpperCase()}`,
-    customer: {
-      name: booking.customer?.name ?? "Customer",
-      email: booking.customer?.email ?? "",
-      phoneNumber: booking.customer?.phoneNumber ?? "",
-    },
-    package: {
-      name: booking.package?.name ?? "Catering package",
-      category: booking.package?.category ?? "",
-      imageUrl: booking.package?.imageUrl ?? null,
-    },
-    eventDate: toIsoString(booking.eventDate),
-    eventLocation: booking.eventLocation ?? "",
-    guestCount: Number(booking.guestCount) || 0,
-    notes: typeof booking.notes === "string" ? booking.notes : "",
-    totalAmountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
-    status: booking.status ?? "requested",
-    paymentStatus: booking.payment?.status ?? "not_due",
-    paymentMethod: booking.payment?.method ?? null,
-    providerReference: booking.payment?.providerReference ?? null,
-    statusHistory: Array.isArray(booking.statusHistory)
-      ? booking.statusHistory.map((entry) => ({
-          status: entry.status ?? "requested",
-          at: toIsoString(entry.at),
-          note: typeof entry.note === "string" ? entry.note : "",
-        }))
-      : [],
-    createdAt: toIsoString(booking.createdAt),
-    updatedAt: toIsoString(booking.updatedAt),
-  }))
+  const bookings = documents.map((booking) => {
+    const pkgManagerId =
+      typeof booking.managerId === "string"
+        ? booking.managerId
+        : booking.managerId instanceof ObjectId
+          ? booking.managerId.toString()
+          : null
+    return {
+      id: booking._id.toString(),
+      reference: `BKG-${booking._id.toString().slice(-6).toUpperCase()}`,
+      managerId: pkgManagerId,
+      managerName: pkgManagerId
+        ? (managerNameMap.get(pkgManagerId) ?? "Unknown manager")
+        : "Unknown manager",
+      customer: {
+        name: booking.customer?.name ?? "Customer",
+        email: booking.customer?.email ?? "",
+        phoneNumber: booking.customer?.phoneNumber ?? "",
+      },
+      package: {
+        name: booking.package?.name ?? "Catering package",
+        category: booking.package?.category ?? "",
+        imageUrl: booking.package?.imageUrl ?? null,
+      },
+      eventDate: toIsoString(booking.eventDate),
+      eventLocation: booking.eventLocation ?? "",
+      guestCount: Number(booking.guestCount) || 0,
+      notes: typeof booking.notes === "string" ? booking.notes : "",
+      totalAmountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
+      status: booking.status ?? "requested",
+      paymentStatus: booking.payment?.status ?? "not_due",
+      paymentMethod: booking.payment?.method ?? null,
+      providerReference: booking.payment?.providerReference ?? null,
+      statusHistory: Array.isArray(booking.statusHistory)
+        ? booking.statusHistory.map((entry) => ({
+            status: entry.status ?? "requested",
+            at: toIsoString(entry.at),
+            note: typeof entry.note === "string" ? entry.note : "",
+          }))
+        : [],
+      createdAt: toIsoString(booking.createdAt),
+      updatedAt: toIsoString(booking.updatedAt),
+    }
+  })
 
   return res.json({
     stats: {
@@ -1016,6 +1486,7 @@ router.get("/bookings", verifyAdminToken, async (req, res) => {
       completed: stats.completed,
       cancelled: stats.cancelled,
     },
+    managers: managersList,
     bookings,
     pagination: {
       page: Math.min(pagination.page, totalPages),
@@ -1096,7 +1567,7 @@ router.get("/transactions", verifyAdminToken, async (req, res) => {
                       {
                         $in: [
                           "$payment.status",
-                          ["due", "manual_pending", "checkout_pending"],
+                          ["due", "manual_pending", "checkout_pending", "failed"],
                         ],
                       },
                     ],

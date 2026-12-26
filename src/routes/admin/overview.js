@@ -210,7 +210,7 @@ router.get("/", verifyAdminToken, async (req, res) => {
                               {
                                 $in: [
                                   "$payment.status",
-                                  ["due", "manual_pending", "checkout_pending"],
+                                  ["due", "manual_pending", "checkout_pending", "failed"],
                                 ],
                               },
                             ],
@@ -229,7 +229,7 @@ router.get("/", verifyAdminToken, async (req, res) => {
                               {
                                 $in: [
                                   "$payment.status",
-                                  ["due", "manual_pending", "checkout_pending"],
+                                  ["due", "manual_pending", "checkout_pending", "failed"],
                                 ],
                               },
                             ],

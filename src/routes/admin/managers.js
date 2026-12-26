@@ -325,6 +325,166 @@ router.get("/", verifyAdminToken, async (req, res) => {
   })
 })
 
+router.get("/:id", verifyAdminToken, async (req, res) => {
+  const managerId = typeof req.params.id === "string" ? req.params.id.trim() : ""
+  if (!managerId || managerId.length > 128) {
+    return res.status(400).json({ error: "Invalid manager ID" })
+  }
+
+  const manager = await userCollection.findOne(buildManagerLookupFilter(managerId), {
+    projection: {
+      id: 1,
+      name: 1,
+      email: 1,
+      image: 1,
+      phoneNumber: 1,
+      location: 1,
+      bio: 1,
+      businessName: 1,
+      businessAddress: 1,
+      createdAt: 1,
+      suspension: 1,
+    },
+  })
+
+  if (!manager) {
+    return res.status(404).json({ error: "Manager not found" })
+  }
+
+  const now = new Date()
+  const idKeys = getManagerIdKeys(manager)
+  const [packages, bookings] = await Promise.all([
+    packageCollection
+      .find(
+        { managerId: { $in: idKeys } },
+        {
+          projection: {
+            name: 1,
+            category: 1,
+            pricePerPerson: 1,
+            minimumGuests: 1,
+            imageUrl: 1,
+            adminHidden: 1,
+            menuItems: 1,
+            updatedAt: 1,
+          },
+        }
+      )
+      .sort({ updatedAt: -1 })
+      .limit(50)
+      .toArray(),
+    bookingCollection
+      .find(
+        { managerId: { $in: idKeys } },
+        {
+          projection: {
+            "customer.name": 1,
+            "package.name": 1,
+            eventDate: 1,
+            guestCount: 1,
+            status: 1,
+            "payment.status": 1,
+            totalAmountInPaisa: 1,
+            createdAt: 1,
+          },
+        }
+      )
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .toArray(),
+  ])
+
+  const { packageCounts, bookingCounts } = await getCountsByManagerId(idKeys)
+  const base = serializeManager(manager, packageCounts, bookingCounts, now)
+
+  return res.json({
+    manager: {
+      ...base,
+      businessName:
+        typeof manager.businessName === "string"
+          ? manager.businessName.trim()
+          : "",
+      businessAddress:
+        typeof manager.businessAddress === "string"
+          ? manager.businessAddress.trim()
+          : "",
+    },
+    packages: packages.map((pkg) => ({
+      id: pkg._id.toString(),
+      name: pkg.name ?? "Untitled package",
+      category: pkg.category ?? "Uncategorized",
+      pricePerPerson: Number(pkg.pricePerPerson) || 0,
+      minimumGuests: Number(pkg.minimumGuests) || 1,
+      menuItemCount: Array.isArray(pkg.menuItems) ? pkg.menuItems.length : 0,
+      imageUrl: typeof pkg.imageUrl === "string" ? pkg.imageUrl : null,
+      adminHidden: pkg.adminHidden === true,
+      isHidden: pkg.adminHidden === true || base.suspension.active,
+    })),
+    bookings: bookings.map((booking) => ({
+      id: booking._id.toString(),
+      customerName: booking.customer?.name ?? "Customer",
+      packageName: booking.package?.name ?? "Catering package",
+      eventDate: parseDate(booking.eventDate)?.toISOString() ?? null,
+      guestCount: Number(booking.guestCount) || 0,
+      status: booking.status ?? "requested",
+      paymentStatus: booking.payment?.status ?? "not_due",
+      totalAmountBdt: Math.round((booking.totalAmountInPaisa ?? 0) / 100),
+      createdAt: parseDate(booking.createdAt)?.toISOString() ?? null,
+    })),
+  })
+})
+
+router.post("/authorize", verifyAdminToken, async (req, res) => {
+  const email =
+    typeof req.body?.email === "string"
+      ? req.body.email.trim().toLowerCase()
+      : ""
+  if (!email || !email.includes("@") || email.length > 200) {
+    return res.status(400).json({ error: "Enter a valid email address" })
+  }
+
+  const user = await userCollection.findOne({
+    email: { $regex: `^${escapeRegularExpression(email)}$`, $options: "i" },
+  })
+  if (!user) {
+    return res
+      .status(404)
+      .json({ error: "No user account found with that email address" })
+  }
+  if (user.role === "admin") {
+    return res
+      .status(409)
+      .json({ error: "Admin accounts cannot be changed to manager here" })
+  }
+  if (user.role === "manager") {
+    return res.status(409).json({ error: "This user is already a manager" })
+  }
+
+  const filter = { _id: user._id }
+  await userCollection.updateOne(filter, {
+    $set: { role: "manager", updatedAt: new Date() },
+  })
+
+  const updated = await userCollection.findOne(filter, {
+    projection: {
+      id: 1,
+      name: 1,
+      email: 1,
+      image: 1,
+      phoneNumber: 1,
+      location: 1,
+      bio: 1,
+      createdAt: 1,
+      suspension: 1,
+    },
+  })
+  const idKeys = getManagerIdKeys(updated)
+  const { packageCounts, bookingCounts } = await getCountsByManagerId(idKeys)
+  return res.json({
+    manager: serializeManager(updated, packageCounts, bookingCounts, new Date()),
+  })
+})
+
 router.patch("/:id/suspension", verifyAdminToken, async (req, res) => {
   const managerId = typeof req.params.id === "string" ? req.params.id.trim() : ""
   if (!managerId || managerId.length > 128) {
