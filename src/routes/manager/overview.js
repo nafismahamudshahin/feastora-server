@@ -177,7 +177,7 @@ router.get("/", verifyManagerToken, async (req, res) => {
                             {
                               $in: [
                                 "$payment.status",
-                                ["due", "manual_pending", "checkout_pending"],
+                                ["due", "manual_pending", "checkout_pending", "failed"],
                               ],
                             },
                           ],
@@ -273,13 +273,7 @@ router.get("/", verifyManagerToken, async (req, res) => {
             pendingActions: [
               {
                 $match: {
-                  $or: [
-                    { status: "requested" },
-                    {
-                      status: "completed",
-                      "payment.status": "manual_pending",
-                    },
-                  ],
+                  status: "requested",
                 },
               },
               { $sort: { updatedAt: -1, createdAt: -1 } },

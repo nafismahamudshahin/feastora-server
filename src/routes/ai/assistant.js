@@ -113,6 +113,7 @@ async function callGemini(apiKey, catalog, messages) {
           contents,
           generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
         }),
+        signal: AbortSignal.timeout(20000),
       }
     )
 
@@ -154,6 +155,7 @@ async function callOpenAI(apiKey, catalog, messages) {
         })),
       ],
     }),
+    signal: AbortSignal.timeout(20000),
   })
 
   if (!response.ok) {

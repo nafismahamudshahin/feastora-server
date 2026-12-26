@@ -13,6 +13,43 @@ const packageCollection = mongoDatabase.collection("cateringPackages")
 const reviewCollection = mongoDatabase.collection("reviews")
 const userCollection = mongoDatabase.collection("user")
 
+const CATEGORY_ALIASES = {
+  wedding: "wedding",
+  weddings: "wedding",
+  "wedding catering": "wedding",
+  birthday: "birthday",
+  birthdays: "birthday",
+  "birthday catering": "birthday",
+  "birthday party catering": "birthday",
+  corporate: "corporate",
+  "corporate catering": "corporate",
+  outdoor: "outdoor",
+  "outdoor catering": "outdoor",
+  "outdoor event catering": "outdoor",
+  family: "family",
+  "family gathering": "family",
+  "family event catering": "family",
+  "family gathering catering": "family",
+}
+
+function buildCategoryFilter(category) {
+  const stem = CATEGORY_ALIASES[category.toLowerCase()]
+  if (stem) {
+    return {
+      category: {
+        $regex: escapeRegularExpression(stem),
+        $options: "i",
+      },
+    }
+  }
+  return {
+    category: {
+      $regex: `^${escapeRegularExpression(category)}$`,
+      $options: "i",
+    },
+  }
+}
+
 router.get("/packages", async (req, res) => {
   const queryValues = [
     "search",
@@ -129,12 +166,7 @@ router.get("/packages", async (req, res) => {
   }
 
   if (category) {
-    conditions.push({
-      category: {
-        $regex: `^${escapeRegularExpression(category)}$`,
-        $options: "i",
-      },
-    })
+    conditions.push(buildCategoryFilter(category))
   }
 
   const priceRange = {}
@@ -224,7 +256,7 @@ router.get("/packages/:id", async (req, res) => {
 
   const {
     _id,
-    managerId: _ignoredManagerId,
+    managerId,
     adminHidden: _ignoredHidden,
     adminHiddenAt: _ignoredHiddenAt,
     adminHiddenBy: _ignoredHiddenBy,
@@ -235,8 +267,76 @@ router.get("/packages/:id", async (req, res) => {
     managerSuspendedUntil: _ignoredManagerSuspendedUntil,
     ...managerPackage
   } = packageDocument
+
+  let managerInfo = null
+  const rawManagerId =
+    typeof managerId === "string"
+      ? managerId.trim()
+      : managerId instanceof ObjectId
+        ? managerId.toString()
+        : ""
+
+  if (rawManagerId) {
+    const alternatives = [{ _id: rawManagerId }, { id: rawManagerId }]
+    if (ObjectId.isValid(rawManagerId)) {
+      alternatives.unshift({ _id: new ObjectId(rawManagerId) })
+    }
+    const managerDoc = await userCollection.findOne(
+      { $or: alternatives },
+      {
+        projection: {
+          name: 1,
+          image: 1,
+          location: 1,
+          bio: 1,
+          phoneNumber: 1,
+          businessName: 1,
+          businessAddress: 1,
+        },
+      }
+    )
+    if (managerDoc) {
+      const displayName =
+        typeof managerDoc.businessName === "string" &&
+        managerDoc.businessName.trim()
+          ? managerDoc.businessName.trim()
+          : typeof managerDoc.name === "string" && managerDoc.name.trim()
+            ? managerDoc.name.trim()
+            : "Feastora Catering Partner"
+      const displayLocation =
+        typeof managerDoc.businessAddress === "string" &&
+        managerDoc.businessAddress.trim()
+          ? managerDoc.businessAddress.trim()
+          : typeof managerDoc.location === "string" &&
+              managerDoc.location.trim()
+            ? managerDoc.location.trim()
+            : null
+      managerInfo = {
+        name: displayName,
+        image:
+          typeof managerDoc.image === "string" && managerDoc.image.trim()
+            ? managerDoc.image.trim()
+            : null,
+        location: displayLocation,
+        bio:
+          typeof managerDoc.bio === "string" && managerDoc.bio.trim()
+            ? managerDoc.bio.trim()
+            : null,
+        phoneNumber:
+          typeof managerDoc.phoneNumber === "string" &&
+          managerDoc.phoneNumber.trim()
+            ? managerDoc.phoneNumber.trim()
+            : null,
+      }
+    }
+  }
+
   return res.json({
-    package: { ...managerPackage, id: _id.toString() },
+    package: {
+      ...managerPackage,
+      id: _id.toString(),
+      ...(managerInfo ? { manager: managerInfo } : {}),
+    },
   })
 })
 
